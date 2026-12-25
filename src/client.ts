@@ -119,6 +119,8 @@ type ComposedSignal =
         timeoutSignal? : AbortSignal
         cancelSignal?  : AbortSignal
         userSignal?    : AbortSignal
+        // Retain the Request while the timeout timer is active (Node 20 undici GC workaround for derived Request.signal).
+        request?       : Request
         cleanup        : () => void
     };
 
@@ -322,6 +324,7 @@ function composeSignal( user?: AbortSignal, timeout?: number, cancel?: AbortSign
         }
 
         removers.length = 0;
+        composed.request = undefined;
     };
 
     const composed: ComposedSignal = { timeoutSignal, cancelSignal : cancel, userSignal : user, cleanup };
@@ -330,6 +333,7 @@ function composeSignal( user?: AbortSignal, timeout?: number, cancel?: AbortSign
     {
         timeoutTimer = setTimeout(() =>
         {
+            void composed.request;
             timeoutController.abort( Object.assign( new Error( 'Request timed out' ), { name : 'TimeoutError' }));
         }, timeout );
     }
@@ -852,6 +856,8 @@ export default class Client
                 }
 
                 let response: Response;
+
+                composed.request = request;
 
                 try
                 {
