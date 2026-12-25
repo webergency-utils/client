@@ -2,13 +2,13 @@ import { getBuffer } from './runtime';
 
 const TEXT_DECODER = new TextDecoder();
 
-export default class ClientResponse
+export default class ClientResponse<T = unknown>
 {
     readonly ok      : boolean;
     readonly status  : number;
     readonly headers : Headers;
     readonly url     : string;
-    data             : unknown | undefined;
+    data             : T | undefined;
 
     #response     : Response;
     #buffer       : Uint8Array | undefined;
@@ -46,17 +46,17 @@ export default class ClientResponse
         return this.#buffer;
     }
 
-    async json<T = unknown>(): Promise<T>
+    async json<U = T>(): Promise<U>
     {
         if( !this.#parsedJson )
         {
             const text = TEXT_DECODER.decode( await this.#bytes());
 
             this.#parsedJson = { value : text ? JSON.parse( text ) : undefined };
-            this.data = this.#parsedJson.value;
+            this.data = this.#parsedJson.value as T | undefined;
         }
 
-        return this.#parsedJson.value as T;
+        return this.#parsedJson.value as U;
     }
 
     async text(): Promise<string>
@@ -72,7 +72,7 @@ export default class ClientResponse
 
         if( BufferCtor ){ return BufferCtor.from( bytes ) }
 
-        return bytes;
+        return bytes.slice();
     }
 
     stream(): ReadableStream<Uint8Array>
@@ -84,6 +84,21 @@ export default class ClientResponse
             return new ReadableStream({
                 start( controller )
                 {
+                    controller.enqueue( bytes );
+                    controller.close();
+                }
+            });
+        }
+
+        if( this.#bytesPromise )
+        {
+            const bytesPromise = this.#bytes();
+
+            return new ReadableStream({
+                async pull( controller )
+                {
+                    const bytes = await bytesPromise;
+
                     controller.enqueue( bytes );
                     controller.close();
                 }

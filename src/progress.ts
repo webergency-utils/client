@@ -1,5 +1,3 @@
-import { isBuffer } from './runtime';
-
 export type ProgressEvent =
     {
         loaded           : number
@@ -12,6 +10,7 @@ export type ProgressHandler = ( event: ProgressEvent ) => void;
 
 const CHUNK = 64 * 1024;
 const TEXT_ENCODER = new TextEncoder();
+const NULL_BODY_STATUSES = new Set([ 101, 204, 205, 304 ]);
 
 function mediaType( type: string ): string | undefined
 {
@@ -91,7 +90,12 @@ function tapWebStream( stream: ReadableStream<Uint8Array>, onProgress: ProgressH
                 return;
             }
 
-            loaded += value.byteLength;
+            const chunk: unknown = value;
+            const byteLength = typeof chunk === 'string'
+                ? TEXT_ENCODER.encode( chunk ).byteLength
+                : (( chunk as { byteLength? : number } | undefined )?.byteLength ?? 0 );
+
+            loaded += byteLength;
             onProgress( progressEvent( loaded, total ));
             controller.enqueue( value );
         },
@@ -144,14 +148,9 @@ export async function applyUploadProgress( body: BodyInit, onProgress: ProgressH
         return { body : streamFromBytes( TEXT_ENCODER.encode( body ), onProgress ) };
     }
 
-    if( isBuffer( body ))
+    if( ArrayBuffer.isView( body ))
     {
-        return { body : streamFromBytes( body, onProgress ) };
-    }
-
-    if( body instanceof Uint8Array )
-    {
-        return { body : streamFromBytes( body, onProgress ) };
+        return { body : streamFromBytes( toUint8Array( body ), onProgress ) };
     }
 
     if( body instanceof ArrayBuffer )
@@ -159,16 +158,31 @@ export async function applyUploadProgress( body: BodyInit, onProgress: ProgressH
         return { body : streamFromBytes( new Uint8Array( body ), onProgress ) };
     }
 
+    if( typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams )
+    {
+        return {
+            body        : streamFromBytes( TEXT_ENCODER.encode( body.toString()), onProgress ),
+            contentType : 'application/x-www-form-urlencoded;charset=UTF-8'
+        };
+    }
+
     if( typeof Blob !== 'undefined' && body instanceof Blob )
     {
-        return { body : streamFromBytes( new Uint8Array( await body.arrayBuffer()), onProgress ), contentType : mediaType( body.type ) };
+        const stream = typeof body.stream === 'function'
+            ? tapWebStream( body.stream() as ReadableStream<Uint8Array>, onProgress, body.size )
+            : streamFromBytes( new Uint8Array( await body.arrayBuffer()), onProgress );
+
+        return { body : stream, contentType : mediaType( body.type ) };
     }
 
     if( typeof FormData !== 'undefined' && body instanceof FormData )
     {
         const blob = await new Response( body ).blob();
+        const stream = typeof blob.stream === 'function'
+            ? tapWebStream( blob.stream() as ReadableStream<Uint8Array>, onProgress, blob.size )
+            : streamFromBytes( new Uint8Array( await blob.arrayBuffer()), onProgress );
 
-        return { body : streamFromBytes( new Uint8Array( await blob.arrayBuffer()), onProgress ), contentType : mediaType( blob.type ) };
+        return { body : stream, contentType : mediaType( blob.type ) };
     }
 
     if( typeof ReadableStream !== 'undefined' && body instanceof ReadableStream )
@@ -188,19 +202,25 @@ export function applyDownloadProgress( response: Response, onProgress: ProgressH
 {
     const body = response.body;
 
-    if( !body )
+    if( !body || NULL_BODY_STATUSES.has( response.status ))
     {
         onProgress( progressEvent( 0, 0 ));
 
         return response;
     }
 
+    const encoding = response.headers.get( 'content-encoding' )?.trim().toLowerCase();
+    const hasEncoding = !!encoding && encoding !== 'identity';
     const raw = response.headers.get( 'content-length' );
-    const total = raw && /^\d+$/.test( raw ) ? Number( raw ) : undefined;
+    const total = !hasEncoding && raw && /^\d+$/.test( raw ) ? Number( raw ) : undefined;
 
-    return new Response( tapWebStream( body, onProgress, total ), {
+    const wrapped = new Response( tapWebStream( body, onProgress, total ), {
         status     : response.status,
         statusText : response.statusText,
         headers    : response.headers
     });
+
+    if( response.url ){ Object.defineProperty( wrapped, 'url', { value : response.url }) }
+
+    return wrapped;
 }

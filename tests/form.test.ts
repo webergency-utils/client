@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { encodeRequestBody, isNodeReadable, isStreamingBody } from '../src/form';
+import { encodeRequestBody, isAsyncIterable, isNodeReadable, isStreamingBody } from '../src/form';
 
 describe( 'form', () =>
 {
@@ -77,5 +77,71 @@ describe( 'form', () =>
         expect( isNodeReadable( null )).toBe( false );
         expect( isStreamingBody( new ReadableStream())).toBe( true );
         expect( isStreamingBody( 'no' )).toBe( false );
+    });
+
+    it( 'should detect async iterables and treat them as streaming bodies', () =>
+    {
+        async function* gen()
+        {
+            yield 'chunk';
+        }
+
+        const iterable = gen();
+
+        expect( isAsyncIterable( iterable )).toBe( true );
+        expect( isStreamingBody( iterable )).toBe( true );
+        expect( isAsyncIterable( null )).toBe( false );
+        expect( isAsyncIterable({})).toBe( false );
+        expect( isAsyncIterable( 'str' )).toBe( false );
+        expect( encodeRequestBody({ body : iterable, headers : {} }).body ).toBe( iterable );
+    });
+
+    it( 'should pass URLSearchParams and ArrayBufferView bodies through without JSON-stringifying', () =>
+    {
+        const params = new URLSearchParams({ a : '1', b : '2' });
+        const int16 = new Int16Array([ 1, 2, 3 ]);
+        const view = new DataView( new ArrayBuffer( 4 ));
+
+        expect( encodeRequestBody({ body : params, headers : {} }).body ).toBe( params );
+        expect( encodeRequestBody({ body : int16, headers : {} }).body ).toBe( int16 );
+        expect( encodeRequestBody({ body : view, headers : {} }).body ).toBe( view );
+    });
+
+    it( 'should append array values in multipart fields while skipping undefined items', () =>
+    {
+        const file = new File([ 'a' ], 'a.txt', { type : 'text/plain' });
+        const encoded = encodeRequestBody({
+            multipart : {
+                tags  : [ 'one', undefined, 'two', 3, true, null ],
+                files : [ file, new Uint8Array([ 1, 2 ]), undefined, new Int16Array([ 4 ]) ]
+            },
+            headers : {}
+        });
+        const fd = encoded.body as FormData;
+
+        expect( fd.getAll( 'tags' )).toEqual([ 'one', 'two', '3', 'true', '' ]);
+
+        const files = fd.getAll( 'files' );
+
+        expect( files ).toHaveLength( 3 );
+        expect(( files[0] as File ).name ).toBe( 'a.txt' );
+        expect( files[1]).toBeInstanceOf( Blob );
+        expect( files[2]).toBeInstanceOf( Blob );
+    });
+
+    it( 'should accept TypeScript interfaces for form and multipart', () =>
+    {
+        interface LoginForm
+        {
+            user : string
+        }
+
+        const form: LoginForm = { user : 'ada' };
+
+        expect( encodeRequestBody({ form, headers : {} }).body ).toBe( 'user=ada' );
+
+        const fd = encodeRequestBody({ multipart : form, headers : {} }).body as FormData;
+
+        expect( fd.get( 'user' )).toBe( 'ada' );
     });
 });

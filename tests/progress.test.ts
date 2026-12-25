@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { applyDownloadProgress, applyUploadProgress, progressEvent } from '../src/progress';
 
 describe( 'progress', () =>
@@ -187,6 +187,118 @@ describe( 'progress', () =>
         expect( noLength.at( -1 )).toBe( 2 );
     });
 
+    it( 'should track upload progress for DataView, Int32Array, and URLSearchParams', async () =>
+    {
+        const seen: number[] = [];
+        const onProgress = ( event: { loaded : number }) => { seen.push( event.loaded ) };
+
+        const view = new DataView( new Uint8Array([ 1, 2, 3, 4 ]).buffer, 1, 2 );
+        const viewed = await applyUploadProgress( view, onProgress );
+
+        expect( await new Response( viewed.body ).arrayBuffer()).toHaveProperty( 'byteLength', 2 );
+        expect( seen ).toEqual([ 0, 2 ]);
+
+        seen.length = 0;
+        const ints = new Int32Array([ 10, 20 ]);
+        const inted = await applyUploadProgress( ints, onProgress );
+
+        expect( await new Response( inted.body ).arrayBuffer()).toHaveProperty( 'byteLength', 8 );
+        expect( seen ).toEqual([ 0, 8 ]);
+
+        seen.length = 0;
+        const params = new URLSearchParams({ a : '1', b : 'hello world' });
+        const expected = params.toString();
+        const encoded = await applyUploadProgress( params, onProgress );
+
+        expect( encoded.contentType ).toBe( 'application/x-www-form-urlencoded;charset=UTF-8' );
+        expect( await new Response( encoded.body ).text()).toBe( expected );
+        expect( seen ).toEqual([ 0, expected.length ]);
+    });
+
+    it( 'should stream Blob without buffering via arrayBuffer and fall back when stream is missing', async () =>
+    {
+        const blobEvents: Array<{ loaded : number, total? : number }> = [];
+        const blob = new Blob([ 'xyz' ], { type : 'text/plain' });
+        const arrayBufferSpy = vi.spyOn( blob, 'arrayBuffer' );
+        const blobbed = await applyUploadProgress( blob, ( event ) => { blobEvents.push({ loaded : event.loaded, total : event.total }) });
+
+        expect( await new Response( blobbed.body ).text()).toBe( 'xyz' );
+        expect( arrayBufferSpy ).not.toHaveBeenCalled();
+        expect( blobbed.contentType?.startsWith( 'text/plain' )).toBe( true );
+        expect( blobEvents ).toEqual([
+            { loaded : 0, total : 3 },
+            { loaded : 3, total : 3 }
+        ]);
+
+        const fallbackEvents: number[] = [];
+        const noStreamBlob = new Blob([ 'ab' ], { type : 'application/octet-stream' });
+
+        Object.defineProperty( noStreamBlob, 'stream', { value : undefined });
+
+        const fallback = await applyUploadProgress( noStreamBlob, ( event ) => { fallbackEvents.push( event.loaded ) });
+
+        expect( await new Response( fallback.body ).text()).toBe( 'ab' );
+        expect( fallback.contentType ).toBe( 'application/octet-stream' );
+        expect( fallbackEvents ).toEqual([ 0, 2 ]);
+    });
+
+    it( 'should track upload progress for FormData and keep content-type', async () =>
+    {
+        const fd = new FormData();
+
+        fd.append( 'a', 'b' );
+
+        const events: Array<{ loaded : number, total? : number }> = [];
+        const formed = await applyUploadProgress( fd, ( event ) => { events.push({ loaded : event.loaded, total : event.total }) });
+
+        expect( formed.contentType ).toMatch( /^multipart\/form-data/ );
+        const bytes = await new Response( formed.body ).arrayBuffer();
+
+        expect( events[0]).toEqual({ loaded : 0, total : bytes.byteLength });
+        expect( events.at( -1 )).toEqual({ loaded : bytes.byteLength, total : bytes.byteLength });
+
+        const originalBlob = Response.prototype.blob;
+        const blobSpy = vi.spyOn( Response.prototype, 'blob' ).mockImplementationOnce( async function( this: Response )
+        {
+            const b = await originalBlob.call( this );
+
+            Object.defineProperty( b, 'stream', { value : undefined });
+
+            return b;
+        });
+
+        const fallbackEvents: number[] = [];
+        const fallbackForm = await applyUploadProgress( fd, ( event ) => { fallbackEvents.push( event.loaded ) });
+        const fallbackBytes = await new Response( fallbackForm.body ).arrayBuffer();
+
+        expect( fallbackForm.contentType ).toMatch( /^multipart\/form-data/ );
+        expect( fallbackEvents ).toEqual([ 0, fallbackBytes.byteLength ]);
+        blobSpy.mockRestore();
+    });
+
+    it( 'should safely compute chunk byte length in tapWebStream for strings and missing byteLength', async () =>
+    {
+        const events: number[] = [];
+        const source = new ReadableStream<unknown>({
+            start( controller )
+            {
+                controller.enqueue( 'é' );
+                controller.enqueue( undefined );
+                controller.enqueue( new Uint8Array([ 1, 2 ]));
+                controller.close();
+            }
+        });
+        const tapped = await applyUploadProgress( source as BodyInit, ( event ) => { events.push( event.loaded ) });
+        const reader = ( tapped.body as ReadableStream<unknown> ).getReader();
+
+        while( !( await reader.read()).done )
+        {
+            /* drain */
+        }
+
+        expect( events ).toEqual([ 0, 2, 2, 4, 4 ]);
+    });
+
     it( 'should cancel a tapped download stream', async () =>
     {
         const source = new ReadableStream<Uint8Array>({
@@ -200,5 +312,69 @@ describe( 'progress', () =>
 
         await reader.read();
         await reader.cancel( 'stop' );
+    });
+
+    it( 'should return response directly for null-body statuses without throwing', () =>
+    {
+        for( const status of [ 204, 205, 304 ])
+        {
+            const events: Array<{ loaded : number, total? : number }> = [];
+            const source = new Response( null, { status });
+            const result = applyDownloadProgress( source, ( event ) => { events.push({ loaded : event.loaded, total : event.total }) });
+
+            expect( result ).toBe( source );
+            expect( events ).toEqual([ { loaded : 0, total : 0 } ]);
+        }
+
+        const events101: Array<{ loaded : number, total? : number }> = [];
+        const switching = {
+            status  : 101,
+            body    : new ReadableStream<Uint8Array>(),
+            headers : new Headers()
+        } as unknown as Response;
+        const result101 = applyDownloadProgress( switching, ( event ) => { events101.push({ loaded : event.loaded, total : event.total }) });
+
+        expect( result101 ).toBe( switching );
+        expect( events101 ).toEqual([ { loaded : 0, total : 0 } ]);
+    });
+
+    it( 'should ignore content-length when content-encoding is present and not identity', async () =>
+    {
+        const events: Array<{ loaded : number, total? : number, lengthComputable : boolean }> = [];
+        const encoded = applyDownloadProgress(
+            new Response( 'hello', { headers : { 'content-length' : '2', 'content-encoding' : ' gzip ' } }),
+            ( event ) => { events.push({ loaded : event.loaded, total : event.total, lengthComputable : event.lengthComputable }) }
+        );
+
+        expect( await encoded.text()).toBe( 'hello' );
+        expect( events ).toEqual([
+            { loaded : 0, total : undefined, lengthComputable : false },
+            { loaded : 5, total : undefined, lengthComputable : false },
+            { loaded : 5, total : 5, lengthComputable : true }
+        ]);
+
+        const identityEvents: Array<{ loaded : number, total? : number }> = [];
+        const identity = applyDownloadProgress(
+            new Response( 'hello', { headers : { 'content-length' : '5', 'content-encoding' : 'identity' } }),
+            ( event ) => { identityEvents.push({ loaded : event.loaded, total : event.total }) }
+        );
+
+        expect( await identity.text()).toBe( 'hello' );
+        expect( identityEvents ).toEqual([
+            { loaded : 0, total : 5 },
+            { loaded : 5, total : 5 }
+        ]);
+    });
+
+    it( 'should preserve response.url on wrapped download responses', async () =>
+    {
+        const source = new Response( 'hello', { headers : { 'content-length' : '5' } });
+
+        Object.defineProperty( source, 'url', { value : 'https://example.com/data' });
+
+        const wrapped = applyDownloadProgress( source, () => {});
+
+        expect( wrapped.url ).toBe( 'https://example.com/data' );
+        expect( await wrapped.text()).toBe( 'hello' );
     });
 });

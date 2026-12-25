@@ -102,6 +102,38 @@ describe( 'ClientResponse', () =>
         expect( await new Response( stream ).text()).toBe( '' );
     });
 
+    it( 'should support typed ClientResponse<T> and json<U>() overrides', async () =>
+    {
+        const res = new ClientResponse<{ id : number }>( new Response( '{"id":42}', {
+            status  : 200,
+            headers : { 'content-type' : 'application/json' }
+        }));
+
+        const data = await res.json();
+
+        expect( data.id ).toBe( 42 );
+        expect( res.data?.id ).toBe( 42 );
+
+        const narrowed = await res.json<{ id : number }>();
+
+        expect( narrowed.id ).toBe( 42 );
+    });
+
+    it( 'should stream from the in-flight bytes promise when a read is already in progress', async () =>
+    {
+        const res = new ClientResponse( new Response( 'concurrent' ));
+
+        const textPromise = res.text();
+        const stream = res.stream();
+        const [ text, streamed ] = await Promise.all([
+            textPromise,
+            new Response( stream ).text()
+        ]);
+
+        expect( text ).toBe( 'concurrent' );
+        expect( streamed ).toBe( 'concurrent' );
+    });
+
     it( 'should expose the raw Response', () =>
     {
         const raw = new Response( 'x' );

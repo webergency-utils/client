@@ -120,6 +120,8 @@ describe( 'Querystring', () =>
         expect( stringify( undefined )).toBe( '' );
         expect( stringify( true )).toBe( '' );
         expect( stringify( 42 )).toBe( '' );
+        expect( stringify( 123n )).toBe( '' );
+        expect( stringify( new Date())).toBe( '' );
         expect( stringify( 'raw' )).toBe( '' );
     });
 
@@ -190,5 +192,68 @@ describe( 'Querystring', () =>
         expect( Array.isArray( parsed.a )).toBe( false );
         expect( parsed ).toEqual({ a : { '99999999' : '1' } });
         expect( stringify( parsed )).toBe( 'a[99999999]=1' );
+    });
+
+    it( 'should keep leading-zero keys as object string keys', () =>
+    {
+        const parsed = parse( 'code[007]=bond&code[01]=one' );
+
+        expect( Array.isArray( parsed.code )).toBe( false );
+        expect( parsed ).toEqual({ code : { '007' : 'bond', '01' : 'one' } });
+    });
+
+    it( 'should compute maxNumericKey accurately across out-of-order keys', () =>
+    {
+        expect( parse( 'a[k]=v&a[10]=ten&a[2]=two&a[][x]=1' )).toEqual({
+            a : { k : 'v', '2' : 'two', '10' : 'ten', '11' : { x : '1' } }
+        });
+    });
+
+    it( 'should not overwrite scalar or null entries when pushing nested objects', () =>
+    {
+        expect( parse( 'a[]=1&a[][b]=2' )).toEqual({ a : [ '1', { b : '2' } ] });
+        expect( parse( 'a[]&a[][b]=2' )).toEqual({ a : [ null, { b : '2' } ] });
+    });
+
+    it( 'should strip a single leading question mark when parsing', () =>
+    {
+        expect( parse( '?' )).toEqual({});
+        expect( parse( '' )).toEqual({});
+        expect( parse( '?foo=bar&baz=1' )).toEqual({ foo : 'bar', baz : '1' });
+        expect( parse( '??foo=bar' )).toEqual({ '?foo' : 'bar' });
+    });
+
+    it( 'should serialize Date and bigint values and guard against circular references', () =>
+    {
+        const d = new Date( '2026-01-02T03:04:05.000Z' );
+
+        expect( stringify({ d, big : 9007199254740993n })).toBe(
+            'd=' + encodeURIComponent( d.toISOString()) + '&big=9007199254740993'
+        );
+
+        const shared = { x : 1 };
+
+        expect( stringify({ a : shared, b : shared })).toBe( 'a[x]=1&b[x]=1' );
+
+        const circular: Record<string, unknown> = {};
+
+        circular.self = circular;
+
+        expect(() => stringify( circular )).toThrow( TypeError );
+        expect(() => stringify( circular )).toThrow( 'Circular reference in query object' );
+    });
+
+    it( 'should parse cookies with null prototype, RFC 6265 unquoting, and first-wins duplicates', () =>
+    {
+        const cookies = parseCookies( 'a="hello"; b=""; c="unclosed; a=second; d="50%off"; e=1%202' );
+
+        expect( Object.getPrototypeOf( cookies )).toBeNull();
+        expect( cookies ).toEqual({
+            a : 'hello',
+            b : '',
+            c : '"unclosed',
+            d : '50%off',
+            e : '1 2'
+        });
     });
 });

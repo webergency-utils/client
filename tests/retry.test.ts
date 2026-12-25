@@ -80,4 +80,24 @@ describe( 'retry', () =>
         expect( retryDelay( 0, '   ' )).toBe( 250 );
         expect( retryDelay( 0, 'Infinity' )).toBe( 250 );
     });
+
+    it( 'should sanitize non-finite, negative, and fractional retry limits and jitter', () =>
+    {
+        expect( normalizeRetry( NaN ).limit ).toBe( 0 );
+        expect( normalizeRetry( Infinity ).limit ).toBe( 0 );
+        expect( normalizeRetry( -5 ).limit ).toBe( 0 );
+        expect( normalizeRetry( 2.9 ).limit ).toBe( 2 );
+
+        expect( normalizeRetry({ limit : NaN, jitter : NaN })).toMatchObject({ limit : 0, jitter : 0 });
+        expect( normalizeRetry({ limit : Infinity, jitter : Infinity })).toMatchObject({ limit : 0, jitter : 0 });
+        expect( normalizeRetry({ limit : -1, jitter : -0.5 })).toMatchObject({ limit : 0, jitter : 0 });
+        expect( normalizeRetry({ limit : 1.7, jitter : 0.3 })).toMatchObject({ limit : 1, jitter : 0.3 });
+    });
+
+    it( 'should clamp non-finite and negative custom retry delays to 0', () =>
+    {
+        expect( computeRetryDelay( 0, null, normalizeRetry({ delay : () => -100 }))).toBe( 0 );
+        expect( computeRetryDelay( 0, null, normalizeRetry({ delay : () => NaN, jitter : 0.5 }))).toBe( 0 );
+        expect( computeRetryDelay( 0, null, normalizeRetry({ delay : () => Infinity, jitter : 0.5 }))).toBe( 0 );
+    });
 });

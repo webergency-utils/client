@@ -34,7 +34,8 @@ export default tseslint.config(
                     'AssignmentExpression > ObjectExpression',
                     // `as const` / `as T` wraps the literal, which would otherwise lose the exemptions above
                     'VariableDeclarator > TSAsExpression > ArrayExpression',
-                    'VariableDeclarator > TSAsExpression > ObjectExpression'
+                    'VariableDeclarator > TSAsExpression > ObjectExpression',
+                    'TSTypeAnnotation > TSTypeLiteral'
                 ]
             }],
             'indent': 'off',

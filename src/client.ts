@@ -19,9 +19,11 @@ export type { RetryDelay, RetryOptions } from './retry';
 export type { CancelTokenSource } from './cancel-token';
 export type { ProgressEvent, ProgressHandler } from './progress';
 
+export type ClientHeaders = HeadersInit | Record<string, string | string[] | null | undefined>;
+
 export type BeforeRequestHook = ( request: Request, options: RequestOptions ) => Request | void | Promise<Request | void>;
 export type AfterResponseHook = ( request: Request, response: Response, options: RequestOptions ) => Response | void | Promise<Response | void>;
-export type BeforeRetryHook = ( request: Request, error: HttpError | undefined, attempt: number ) => void | Promise<void>;
+export type BeforeRetryHook = ( request: Request, error: HttpError | undefined, attempt: number, response?: Response ) => void | Promise<void>;
 export type BeforeErrorHook = ( error: HttpError ) => HttpError | void | Promise<HttpError | void>;
 export type BeforeRedirectHook = ( request: Request, response: Response, url: string, options: RequestOptions ) => string | Request | void | Promise<string | Request | void>;
 
@@ -53,7 +55,7 @@ export type ClientOptions = FetchInit &
 {
     webroot?            : string
     baseURL?            : string
-    headers?            : HeadersInit
+    headers?            : ClientHeaders
     timeout?            : number
     retry?              : number | RetryOptions
     hooks?              : ClientHooks
@@ -74,13 +76,13 @@ export type RequestOptions = ClientOptions &
 {
     query?     : unknown
     body?      : unknown
-    form?      : Record<string, unknown>
-    multipart? : Record<string, unknown>
+    form?      : Record<string, unknown> | object
+    multipart? : Record<string, unknown> | object
 };
 
-export type ClientPromise = Promise<ClientResponse> &
+export type ClientPromise<T = unknown> = Promise<ClientResponse<T>> &
 {
-    json   : <T = unknown>() => Promise<T>
+    json   : <U = T>() => Promise<U>
     text   : () => Promise<string>
     buffer : () => Promise<Uint8Array>
     stream : () => Promise<ReadableStream<Uint8Array>>
@@ -90,6 +92,7 @@ const REDIRECT_STATUS = new Set([ 301, 302, 303, 307, 308 ]);
 const DEFAULT_MAX_REDIRECTS = 20;
 const SENSITIVE_HEADERS = [ 'authorization', 'proxy-authorization', 'cookie' ];
 const BODY_HEADERS = [ 'content-type', 'content-length', 'transfer-encoding', 'content-encoding', 'content-language', 'content-location' ];
+const NOOP = () => {};
 
 type RequestCtorInit = RequestInit &
 {
@@ -97,57 +100,87 @@ type RequestCtorInit = RequestInit &
     priority? : RequestPriority
 };
 
+type ParsedWebroot =
+    {
+        key      : string
+        base     : string
+        origin   : string
+        protocol : string
+    };
+
+type DispatchFlag =
+    {
+        skipAutoJson : boolean
+    };
+
 type ComposedSignal =
     {
         signal?        : AbortSignal
         timeoutSignal? : AbortSignal
-        timeoutTimer?  : ReturnType<typeof setTimeout>
         cancelSignal?  : AbortSignal
         userSignal?    : AbortSignal
-        request?       : Request
+        cleanup        : () => void
     };
 
-function wrap( promise: Promise<ClientResponse> ): ClientPromise
+function wrap<T = unknown>( promise: Promise<ClientResponse<T>>, flag: DispatchFlag ): ClientPromise<T>
 {
-    const p = promise as ClientPromise;
+    const p = promise as ClientPromise<T>;
 
-    p.json = <T = unknown>() => promise.then( r => r.json<T>());
+    p.json = <U = T>(): Promise<U> => promise.then( r => r.json<U>());
     p.text = () => promise.then( r => r.text());
     p.buffer = () => promise.then( r => r.buffer());
-    p.stream = () => promise.then( r => r.stream());
+    p.stream = () =>
+    {
+        flag.skipAutoJson = true;
+
+        return promise.then( r => r.stream());
+    };
 
     return p;
 }
 
-function lowercaseHeaders( headers?: HeadersInit ): Record<string, string>
+function applyHeaders( target: Record<string, string>, headers?: ClientHeaders ): void
 {
-    const out: Record<string, string> = {};
-
-    if( !headers ){ return out }
+    if( !headers ){ return }
 
     if( headers instanceof Headers )
     {
-        headers.forEach(( value, key ) => { out[key.toLowerCase()] = value });
+        headers.forEach(( value, key ) => { target[key.toLowerCase()] = value });
 
-        return out;
+        return;
     }
 
     if( Array.isArray( headers ))
     {
         for( const [ key, value ] of headers )
         {
-            out[String( key ).toLowerCase()] = String( value );
+            target[String( key ).toLowerCase()] = String( value );
         }
 
-        return out;
+        return;
     }
 
     for( const [ key, value ] of Object.entries( headers ))
     {
         if( value === undefined ){ continue }
 
-        out[key.toLowerCase()] = Array.isArray( value ) ? value.join( ', ' ) : String( value );
+        const lower = key.toLowerCase();
+
+        if( value === null )
+        {
+            delete target[lower];
+            continue;
+        }
+
+        target[lower] = Array.isArray( value ) ? value.join( ', ' ) : String( value );
     }
+}
+
+function lowercaseHeaders( headers?: ClientHeaders ): Record<string, string>
+{
+    const out: Record<string, string> = {};
+
+    applyHeaders( out, headers );
 
     return out;
 }
@@ -161,9 +194,13 @@ const EMPTY_HOOKS: Required<ClientHooks> =
     beforeRedirect : []
 };
 
-function mergeHeaders( base?: HeadersInit, extra?: HeadersInit ): Record<string, string>
+function mergeHeaders( base?: ClientHeaders, extra?: ClientHeaders ): Record<string, string>
 {
-    return { ...lowercaseHeaders( base ), ...lowercaseHeaders( extra ) };
+    const out = lowercaseHeaders( base );
+
+    applyHeaders( out, extra );
+
+    return out;
 }
 
 function mergeHooks( base?: ClientHooks, extra?: ClientHooks ): Required<ClientHooks>
@@ -184,18 +221,26 @@ function resolveWebroot( options: ClientOptions ): string | undefined
     return options.webroot ?? options.baseURL;
 }
 
-let lastWebrootKey: string | undefined;
-let lastWebrootVal: { base : string, origin : string } | undefined;
-
-function parseWebroot( webroot: string ): { base : string, origin : string }
+function parseWebroot( webroot: string ): ParsedWebroot
 {
-    if( webroot === lastWebrootKey && lastWebrootVal )
+    const queryIndex = webroot.indexOf( '?' );
+    const hashIndex = webroot.indexOf( '#' );
+    let cut = -1;
+
+    if( queryIndex !== -1 && hashIndex !== -1 )
     {
-        return lastWebrootVal;
+        cut = Math.min( queryIndex, hashIndex );
+    }
+    else if( queryIndex !== -1 )
+    {
+        cut = queryIndex;
+    }
+    else if( hashIndex !== -1 )
+    {
+        cut = hashIndex;
     }
 
-    const queryIndex = webroot.indexOf( '?' );
-    let trimmed = queryIndex === -1 ? webroot : webroot.slice( 0, queryIndex );
+    let trimmed = cut === -1 ? webroot : webroot.slice( 0, cut );
 
     while( trimmed.endsWith( '/' ))
     {
@@ -203,10 +248,26 @@ function parseWebroot( webroot: string ): { base : string, origin : string }
     }
 
     const base = trimmed + '/';
-    lastWebrootKey = webroot;
-    lastWebrootVal = { base, origin : new URL( base ).origin };
+    const parsed = new URL( base );
 
-    return lastWebrootVal;
+    return { key : webroot, base, origin : parsed.origin, protocol : parsed.protocol };
+}
+
+function resolveParsedUrl( parsed: ParsedWebroot, path: string ): string
+{
+    const resolved = new URL( path.replace( /^[/\\]+/, '' ), parsed.base );
+
+    if( resolved.origin !== parsed.origin )
+    {
+        throw new TypeError( `Resolved URL origin mismatch: ${resolved.origin}` );
+    }
+
+    if( parsed.origin === 'null' && resolved.protocol !== parsed.protocol )
+    {
+        throw new TypeError( `Resolved URL protocol mismatch: ${resolved.protocol}` );
+    }
+
+    return resolved.toString();
 }
 
 export function resolveUrl( webroot: string | undefined, path: string ): string
@@ -215,15 +276,7 @@ export function resolveUrl( webroot: string | undefined, path: string ): string
 
     if( !webroot ){ return path }
 
-    const { base, origin } = parseWebroot( webroot );
-    const resolved = new URL( path.replace( /^[/\\]+/, '' ), base );
-
-    if( resolved.origin !== origin )
-    {
-        throw new TypeError( `Resolved URL origin mismatch: ${resolved.origin}` );
-    }
-
-    return resolved.toString();
+    return resolveParsedUrl( parseWebroot( webroot ), path );
 }
 
 function resolveJar( value: boolean | CookieJar | undefined, inherited?: CookieJar ): CookieJar | undefined
@@ -248,17 +301,35 @@ function pick<T>( request: T | undefined, instance: T | undefined, fallback: T )
 
 function composeSignal( user?: AbortSignal, timeout?: number, cancel?: AbortSignal ): ComposedSignal
 {
-    if( !user && !timeout && !cancel ){ return {} }
+    if( !user && !timeout && !cancel ){ return { cleanup : NOOP } }
 
     const timeoutController = timeout ? new AbortController() : undefined;
     const timeoutSignal = timeoutController?.signal;
-    const composed: ComposedSignal = { timeoutSignal, cancelSignal : cancel, userSignal : user };
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const removers: Array<() => void> = [];
+
+    const cleanup = () =>
+    {
+        if( timeoutTimer !== undefined )
+        {
+            clearTimeout( timeoutTimer );
+            timeoutTimer = undefined;
+        }
+
+        for( const remove of removers )
+        {
+            remove();
+        }
+
+        removers.length = 0;
+    };
+
+    const composed: ComposedSignal = { timeoutSignal, cancelSignal : cancel, userSignal : user, cleanup };
 
     if( timeoutController )
     {
-        composed.timeoutTimer = setTimeout(() =>
+        timeoutTimer = setTimeout(() =>
         {
-            void composed.request;
             timeoutController.abort( Object.assign( new Error( 'Request timed out' ), { name : 'TimeoutError' }));
         }, timeout );
     }
@@ -284,7 +355,10 @@ function composeSignal( user?: AbortSignal, timeout?: number, cancel?: AbortSign
                 break;
             }
 
-            sig.addEventListener( 'abort', () => controller.abort( sig.reason ), { once : true });
+            const onAbort = () => controller.abort( sig.reason );
+
+            sig.addEventListener( 'abort', onAbort, { once : true });
+            removers.push(() => sig.removeEventListener( 'abort', onAbort ));
         }
 
         composed.signal = controller.signal;
@@ -297,6 +371,32 @@ function composeSignal( user?: AbortSignal, timeout?: number, cancel?: AbortSign
     return composed;
 }
 
+function withSignal<T>( promise: Promise<T>, signal?: AbortSignal ): Promise<T>
+{
+    if( !signal ){ return promise }
+
+    if( signal.aborted ){ return Promise.reject( signal.reason ) }
+
+    return new Promise<T>(( resolve, reject ) =>
+    {
+        const onAbort = () => reject( signal.reason );
+
+        signal.addEventListener( 'abort', onAbort, { once : true });
+        promise.then(
+            value =>
+            {
+                signal.removeEventListener( 'abort', onAbort );
+                resolve( value );
+            },
+            error =>
+            {
+                signal.removeEventListener( 'abort', onAbort );
+                reject( error );
+            }
+        );
+    });
+}
+
 function abortError( cause: unknown, timeoutSignal?: AbortSignal, cancelSignal?: AbortSignal, userSignal?: AbortSignal ): HttpError
 {
     if( timeoutSignal?.aborted || ( cause instanceof Error && cause.name === 'TimeoutError' ))
@@ -307,12 +407,35 @@ function abortError( cause: unknown, timeoutSignal?: AbortSignal, cancelSignal?:
     if( cancelSignal?.aborted || userSignal?.aborted || ( cause instanceof Error && cause.name === 'AbortError' ))
     {
         const rawReason = cancelSignal?.aborted ? cancelSignal.reason : userSignal?.reason;
-        const reason = typeof rawReason === 'string' ? rawReason : undefined;
+        let reason: string | undefined;
+
+        if( typeof rawReason === 'string' )
+        {
+            reason = rawReason;
+        }
+        else if( rawReason instanceof Error && rawReason.name !== 'AbortError' && rawReason.message )
+        {
+            reason = rawReason.message;
+        }
 
         return new HttpError( reason || 'Request canceled', { code : 'CANCELED', cause });
     }
 
     return new HttpError( 'Network request failed', { code : 'NETWORK', cause });
+}
+
+async function runBeforeError( error: HttpError, hooks: BeforeErrorHook[]): Promise<HttpError>
+{
+    let current = error;
+
+    for( const hook of hooks )
+    {
+        const next = await hook( current );
+
+        if( next instanceof HttpError ){ current = next }
+    }
+
+    return current;
 }
 
 function isJsonContentType( headers: Headers ): boolean
@@ -359,10 +482,12 @@ async function readErrorBody( response: Response ): Promise<unknown>
 
 function sleep( ms: number, userSignal?: AbortSignal, cancelSignal?: AbortSignal ): Promise<void>
 {
-    const { signal } = composeSignal( userSignal, undefined, cancelSignal );
+    const { signal, cleanup } = composeSignal( userSignal, undefined, cancelSignal );
 
     if( signal?.aborted )
     {
+        cleanup();
+
         return Promise.reject( abortError( signal.reason, undefined, cancelSignal, userSignal ));
     }
 
@@ -371,17 +496,31 @@ function sleep( ms: number, userSignal?: AbortSignal, cancelSignal?: AbortSignal
         const onAbort = () =>
         {
             clearTimeout( timer );
+            cleanup();
             reject( abortError( signal?.reason, undefined, cancelSignal, userSignal ));
         };
 
         const timer = setTimeout(() =>
         {
             signal?.removeEventListener( 'abort', onAbort );
+            cleanup();
             resolve();
         }, ms );
 
         signal?.addEventListener( 'abort', onAbort, { once : true });
     });
+}
+
+async function retrySleep( ms: number, hooks: BeforeErrorHook[], userSignal?: AbortSignal, cancelSignal?: AbortSignal ): Promise<void>
+{
+    try
+    {
+        await sleep( ms, userSignal, cancelSignal );
+    }
+    catch( error )
+    {
+        throw await runBeforeError( error as HttpError, hooks );
+    }
 }
 
 function followManually( jar: CookieJar | undefined, options: RequestOptions ): boolean
@@ -434,19 +573,20 @@ async function drain( response: Response ): Promise<void>
 {
     try
     {
-        await response.arrayBuffer();
+        await response.body?.cancel();
     }
     catch
     {
-        /* drained or empty */
+        /* canceled or empty */
     }
 }
 
 export default class Client
 {
-    #options     : ClientOptions;
-    #baseHeaders : Record<string, string>;
-    #cookieJar   : CookieJar | undefined;
+    #options       : ClientOptions;
+    #baseHeaders   : Record<string, string>;
+    #cookieJar     : CookieJar | undefined;
+    #parsedWebroot : ParsedWebroot | undefined;
 
     constructor( options: ClientOptions = {})
     {
@@ -481,34 +621,50 @@ export default class Client
         });
     }
 
-    static request( method: string, url: string, options?: RequestOptions ){ return new Client().request( method, url, options ) }
-    static get    ( url: string, options?: RequestOptions ){ return new Client().get( url, options ) }
-    static post   ( url: string, options?: RequestOptions ){ return new Client().post( url, options ) }
-    static put    ( url: string, options?: RequestOptions ){ return new Client().put( url, options ) }
-    static patch  ( url: string, options?: RequestOptions ){ return new Client().patch( url, options ) }
-    static delete ( url: string, options?: RequestOptions ){ return new Client().delete( url, options ) }
-    static head   ( url: string, options?: RequestOptions ){ return new Client().head( url, options ) }
-    static options( url: string, options?: RequestOptions ){ return new Client().options( url, options ) }
+    static request<T = unknown>( method: string, url: string, options?: RequestOptions ){ return new Client().request<T>( method, url, options ) }
+    static get<T = unknown>( url: string, options?: RequestOptions ){ return new Client().get<T>( url, options ) }
+    static post<T = unknown>( url: string, options?: RequestOptions ){ return new Client().post<T>( url, options ) }
+    static put<T = unknown>( url: string, options?: RequestOptions ){ return new Client().put<T>( url, options ) }
+    static patch<T = unknown>( url: string, options?: RequestOptions ){ return new Client().patch<T>( url, options ) }
+    static delete<T = unknown>( url: string, options?: RequestOptions ){ return new Client().delete<T>( url, options ) }
+    static head<T = unknown>( url: string, options?: RequestOptions ){ return new Client().head<T>( url, options ) }
+    static options<T = unknown>( url: string, options?: RequestOptions ){ return new Client().options<T>( url, options ) }
 
-    request( method: string, url: string, options?: RequestOptions ){ return this.#send( method.toUpperCase(), url, options ) }
-    get    ( url: string, options?: RequestOptions ){ return this.#send( 'GET', url, options ) }
-    post   ( url: string, options?: RequestOptions ){ return this.#send( 'POST', url, options ) }
-    put    ( url: string, options?: RequestOptions ){ return this.#send( 'PUT', url, options ) }
-    patch  ( url: string, options?: RequestOptions ){ return this.#send( 'PATCH', url, options ) }
-    delete ( url: string, options?: RequestOptions ){ return this.#send( 'DELETE', url, options ) }
-    head   ( url: string, options?: RequestOptions ){ return this.#send( 'HEAD', url, options ) }
-    options( url: string, options?: RequestOptions ){ return this.#send( 'OPTIONS', url, options ) }
+    request<T = unknown>( method: string, url: string, options?: RequestOptions ){ return this.#send<T>( method.toUpperCase(), url, options ) }
+    get<T = unknown>( url: string, options?: RequestOptions ){ return this.#send<T>( 'GET', url, options ) }
+    post<T = unknown>( url: string, options?: RequestOptions ){ return this.#send<T>( 'POST', url, options ) }
+    put<T = unknown>( url: string, options?: RequestOptions ){ return this.#send<T>( 'PUT', url, options ) }
+    patch<T = unknown>( url: string, options?: RequestOptions ){ return this.#send<T>( 'PATCH', url, options ) }
+    delete<T = unknown>( url: string, options?: RequestOptions ){ return this.#send<T>( 'DELETE', url, options ) }
+    head<T = unknown>( url: string, options?: RequestOptions ){ return this.#send<T>( 'HEAD', url, options ) }
+    options<T = unknown>( url: string, options?: RequestOptions ){ return this.#send<T>( 'OPTIONS', url, options ) }
 
-    #send( method: string, url: string, options: RequestOptions = {}): ClientPromise
+    #resolveUrl( webroot: string | undefined, path: string ): string
     {
-        return wrap( this.#dispatch( method, url, options ));
+        if( /^https?:\/\//i.test( path )){ return path }
+
+        if( !webroot ){ return path }
+
+        if( this.#parsedWebroot?.key !== webroot )
+        {
+            this.#parsedWebroot = parseWebroot( webroot );
+        }
+
+        return resolveParsedUrl( this.#parsedWebroot, path );
     }
 
-    async #dispatch( method: string, url: string, options: RequestOptions ): Promise<ClientResponse>
+    #send<T = unknown>( method: string, url: string, options: RequestOptions = {}): ClientPromise<T>
+    {
+        const flag: DispatchFlag = { skipAutoJson : false };
+
+        return wrap<T>( this.#dispatch<T>( method, url, options, flag ), flag );
+    }
+
+    async #dispatch<T = unknown>( method: string, url: string, options: RequestOptions, flag: DispatchFlag ): Promise<ClientResponse<T>>
     {
         const hooks = mergeHooks( this.#options.hooks, options.hooks );
         const baseHeaders = options.headers
-            ? { ...this.#baseHeaders, ...lowercaseHeaders( options.headers ) }
+            ? mergeHeaders( this.#baseHeaders, options.headers )
             : { ...this.#baseHeaders };
         const merged: RequestOptions =
         {
@@ -548,9 +704,14 @@ export default class Client
         const manual = followManually( jar, merged );
         const redirectLimit = merged.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
 
-        merged.cancelToken?.throwIfRequested();
+        if( merged.cancelToken?.requested )
+        {
+            const error = new HttpError( merged.cancelToken.reason || 'Request canceled', { code : 'CANCELED' });
 
-        let currentUrl = resolveUrl( merged.webroot, url );
+            throw await runBeforeError( error, hooks.beforeError );
+        }
+
+        let currentUrl = this.#resolveUrl( merged.webroot, url );
         let currentMethod = method;
         let encoded = encodeRequestBody({
             body      : options.body,
@@ -560,7 +721,7 @@ export default class Client
         });
         let redirects = 0;
         let attempt = 0;
-        let pending: Request | undefined;
+        let pendingTemplate: Request | undefined;
         let previousUrl: string | undefined;
 
         if( options.query )
@@ -569,7 +730,11 @@ export default class Client
 
             if( qs )
             {
-                currentUrl += ( currentUrl.includes( '?' ) ? '&' : '?' ) + qs;
+                const hashIndex = currentUrl.indexOf( '#' );
+                const base = hashIndex === -1 ? currentUrl : currentUrl.slice( 0, hashIndex );
+                const fragment = hashIndex === -1 ? '' : currentUrl.slice( hashIndex );
+
+                currentUrl = base + ( base.includes( '?' ) ? '&' : '?' ) + qs + fragment;
             }
         }
 
@@ -577,280 +742,360 @@ export default class Client
 
         while( true )
         {
-            const headers = new Headers({ ...baseHeaders, ...encoded.headers });
-
-            if( encoded.body instanceof FormData )
-            {
-                headers.delete( 'content-type' );
-            }
-
-            if( jar )
-            {
-                const cookie = jar.get( currentUrl, originUrl, previousUrl );
-
-                if( cookie )
-                {
-                    const existing = headers.get( 'cookie' );
-
-                    headers.set( 'cookie', existing ? `${existing}; ${cookie}` : cookie );
-                }
-            }
-
             const composed = composeSignal( merged.signal, merged.timeout, merged.cancelToken?.signal );
-            const { signal, timeoutSignal, timeoutTimer, cancelSignal, userSignal } = composed;
-            let body = ( currentMethod === 'GET' || currentMethod === 'HEAD' ) ? undefined : encoded.body;
-
-            if( body && merged.onUploadProgress )
-            {
-                const tracked = await applyUploadProgress( body as BodyInit, merged.onUploadProgress );
-
-                body = tracked.body;
-
-                if( tracked.contentType && !headers.has( 'content-type' ))
-                {
-                    headers.set( 'content-type', tracked.contentType );
-                }
-            }
-
-            let request: Request;
-
-            if( pending )
-            {
-                request = pending;
-                pending = undefined;
-
-                if( jar )
-                {
-                    const cookie = jar.get( request.url, originUrl, previousUrl );
-
-                    if( cookie )
-                    {
-                        const cookieHeaders = new Headers( request.headers );
-
-                        cookieHeaders.set( 'cookie', cookie );
-                        request = new Request( request, { headers : cookieHeaders });
-                    }
-                }
-            }
-            else
-            {
-                const init: RequestCtorInit =
-                {
-                    method   : currentMethod,
-                    headers,
-                    body     : body as BodyInit | undefined,
-                    signal,
-                    redirect : manual ? 'manual' : ( merged.redirect ?? 'follow' )
-                };
-
-                applyFetchInit( init, merged );
-
-                if( body && ( isStreamingBody( body ) || init.duplex || merged.onUploadProgress ))
-                {
-                    init.duplex = merged.duplex ?? 'half';
-                }
-
-                request = new Request( currentUrl, init );
-            }
-
-            for( const hook of hooks.beforeRequest )
-            {
-                const next = await hook( request, merged );
-
-                if( next instanceof Request ){ request = next }
-            }
-
-            let response: Response;
-
-            composed.request = request;
+            const { signal, timeoutSignal, cancelSignal, userSignal } = composed;
 
             try
             {
-                response = await doFetch( request );
-            }
-            catch( cause )
-            {
-                if( timeoutTimer !== undefined ){ clearTimeout( timeoutTimer ) }
+                const headers = new Headers({ ...baseHeaders, ...encoded.headers });
 
-                const error = abortError( cause, timeoutSignal, cancelSignal, userSignal );
-
-                if( error.code !== 'CANCELED' && !isStreamingBody( encoded.body ) && shouldRetry({ attempt, method : currentMethod, retry, error }))
+                if( encoded.body instanceof FormData )
                 {
-                    for( const hook of hooks.beforeRetry )
-                    {
-                        await hook( request, error, attempt );
-                    }
-
-                    await sleep( computeRetryDelay( attempt, null, retry ), userSignal, cancelSignal );
-                    attempt += 1;
-
-                    continue;
+                    headers.delete( 'content-type' );
                 }
 
-                throw error;
-            }
-
-            if( timeoutTimer !== undefined ){ clearTimeout( timeoutTimer ) }
-
-            if( jar )
-            {
-                jar.storeFromResponse( request.url, response.headers );
-            }
-
-            if( manual && REDIRECT_STATUS.has( response.status ))
-            {
-                const location = response.headers.get( 'location' );
-
-                if( location && redirects < redirectLimit )
+                if( jar )
                 {
-                    let parsedNext: URL;
+                    const cookie = jar.get( currentUrl, originUrl, previousUrl );
 
-                    try
+                    if( cookie )
                     {
-                        parsedNext = new URL( location, request.url );
+                        const existing = headers.get( 'cookie' );
+
+                        headers.set( 'cookie', existing ? `${existing}; ${cookie}` : cookie );
                     }
-                    catch( cause )
+                }
+
+                let body = ( currentMethod === 'GET' || currentMethod === 'HEAD' ) ? undefined : encoded.body;
+
+                if( body && merged.onUploadProgress && !pendingTemplate )
+                {
+                    const tracked = await applyUploadProgress( body as BodyInit, merged.onUploadProgress );
+
+                    body = tracked.body;
+
+                    if( tracked.contentType && !headers.has( 'content-type' ))
                     {
-                        throw new HttpError( `Invalid redirect URL: ${location}`, {
-                            status : response.status,
-                            code   : 'HTTP_ERROR',
-                            response,
-                            cause
-                        });
+                        headers.set( 'content-type', tracked.contentType );
+                    }
+                }
+
+                let request: Request;
+                const overrideActive = Boolean( pendingTemplate );
+
+                if( pendingTemplate )
+                {
+                    const preservePending = retry.limit > 0 && retry.methods.has( pendingTemplate.method.toUpperCase());
+                    const baseReq = preservePending ? pendingTemplate.clone() : pendingTemplate;
+
+                    if( !preservePending ){ pendingTemplate = undefined }
+
+                    const reqInit: RequestCtorInit = {};
+                    let needsRebuild = false;
+
+                    if( signal )
+                    {
+                        reqInit.signal = signal;
+                        needsRebuild = true;
                     }
 
-                    if( parsedNext.protocol !== 'http:' && parsedNext.protocol !== 'https:' )
+                    if( jar )
                     {
-                        throw new HttpError( `Unsupported redirect protocol: ${parsedNext.protocol}`, {
+                        const cookie = jar.get( baseReq.url, originUrl, previousUrl );
+
+                        if( cookie )
+                        {
+                            const cookieHeaders = new Headers( baseReq.headers );
+                            const existing = cookieHeaders.get( 'cookie' );
+
+                            cookieHeaders.set( 'cookie', existing ? `${existing}; ${cookie}` : cookie );
+                            reqInit.headers = cookieHeaders;
+                            needsRebuild = true;
+                        }
+                    }
+
+                    if( needsRebuild && baseReq.body )
+                    {
+                        reqInit.duplex = merged.duplex ?? 'half';
+                    }
+
+                    request = needsRebuild ? new Request( baseReq, reqInit ) : baseReq;
+                }
+                else
+                {
+                    const init: RequestCtorInit =
+                    {
+                        method   : currentMethod,
+                        headers,
+                        body     : body as BodyInit | undefined,
+                        signal,
+                        redirect : manual ? 'manual' : ( merged.redirect ?? 'follow' )
+                    };
+
+                    applyFetchInit( init, merged );
+
+                    if( body && ( isStreamingBody( body ) || init.duplex || merged.onUploadProgress ))
+                    {
+                        init.duplex = merged.duplex ?? 'half';
+                    }
+
+                    request = new Request( currentUrl, init );
+                }
+
+                const canRetryBody = overrideActive ? Boolean( pendingTemplate ) : !isStreamingBody( encoded.body );
+
+                for( const hook of hooks.beforeRequest )
+                {
+                    const next = await hook( request, merged );
+
+                    if( next instanceof Request ){ request = next }
+                }
+
+                let response: Response;
+
+                try
+                {
+                    response = await doFetch( request );
+                }
+                catch( cause )
+                {
+                    composed.cleanup();
+
+                    const error = abortError( cause, timeoutSignal, cancelSignal, userSignal );
+
+                    if( error.code !== 'CANCELED' && canRetryBody && shouldRetry({ attempt, method : currentMethod, retry, error }))
+                    {
+                        for( const hook of hooks.beforeRetry )
+                        {
+                            await hook( request, error, attempt );
+                        }
+
+                        await retrySleep( computeRetryDelay( attempt, null, retry ), hooks.beforeError, userSignal, cancelSignal );
+
+                        attempt += 1;
+
+                        continue;
+                    }
+
+                    throw await runBeforeError( error, hooks.beforeError );
+                }
+
+                if( jar )
+                {
+                    jar.storeFromResponse( request.url, response.headers );
+                }
+
+                if( manual && REDIRECT_STATUS.has( response.status ))
+                {
+                    const location = response.headers.get( 'location' );
+
+                    if( location && redirects < redirectLimit )
+                    {
+                        if(( response.status === 307 || response.status === 308 ) && isStreamingBody( encoded.body ))
+                        {
+                            throw await runBeforeError( new HttpError( 'Cannot follow 307/308 redirect with a streaming body', {
+                                status : response.status,
+                                code   : 'HTTP_ERROR',
+                                response
+                            }), hooks.beforeError );
+                        }
+
+                        let parsedNext: URL;
+
+                        try
+                        {
+                            parsedNext = new URL( location, request.url );
+                        }
+                        catch( cause )
+                        {
+                            throw await runBeforeError( new HttpError( `Invalid redirect URL: ${location}`, {
+                                status : response.status,
+                                code   : 'HTTP_ERROR',
+                                response,
+                                cause
+                            }), hooks.beforeError );
+                        }
+
+                        if( parsedNext.protocol !== 'http:' && parsedNext.protocol !== 'https:' )
+                        {
+                            throw await runBeforeError( new HttpError( `Unsupported redirect protocol: ${parsedNext.protocol}`, {
+                                status : response.status,
+                                code   : 'HTTP_ERROR',
+                                response
+                            }), hooks.beforeError );
+                        }
+
+                        let nextUrl = parsedNext.toString();
+                        let override: Request | undefined;
+                        const prevOrigin = new URL( request.url ).origin;
+
+                        previousUrl = request.url;
+                        pendingTemplate = undefined;
+
+                        for( const hook of hooks.beforeRedirect )
+                        {
+                            const next = await hook( request, response, nextUrl, merged );
+
+                            if( next instanceof Request )
+                            {
+                                override = next;
+                                nextUrl = next.url;
+                            }
+                            else if( typeof next === 'string' )
+                            {
+                                override = undefined;
+                                nextUrl = next;
+                            }
+                        }
+
+                        let parsedFinal: URL;
+
+                        try
+                        {
+                            parsedFinal = new URL( nextUrl, request.url );
+                        }
+                        catch( cause )
+                        {
+                            throw await runBeforeError( new HttpError( `Invalid redirect URL: ${nextUrl}`, {
+                                status : response.status,
+                                code   : 'HTTP_ERROR',
+                                response,
+                                cause
+                            }), hooks.beforeError );
+                        }
+
+                        if( parsedFinal.protocol !== 'http:' && parsedFinal.protocol !== 'https:' )
+                        {
+                            throw await runBeforeError( new HttpError( `Unsupported redirect protocol: ${parsedFinal.protocol}`, {
+                                status : response.status,
+                                code   : 'HTTP_ERROR',
+                                response
+                            }), hooks.beforeError );
+                        }
+
+                        if( override )
+                        {
+                            pendingTemplate = override;
+                            currentUrl = parsedFinal.toString();
+                            currentMethod = override.method;
+                        }
+                        else
+                        {
+                            currentUrl = parsedFinal.toString();
+
+                            const redirected = redirectMethod( currentMethod, response.status );
+
+                            currentMethod = redirected.method;
+
+                            if( redirected.dropBody )
+                            {
+                                encoded = { body : undefined, headers : {} };
+
+                                for( const key of BODY_HEADERS )
+                                {
+                                    delete baseHeaders[key];
+                                }
+                            }
+                        }
+
+                        if( parsedFinal.origin !== prevOrigin )
+                        {
+                            for( const key of SENSITIVE_HEADERS )
+                            {
+                                delete baseHeaders[key];
+                                delete encoded.headers[key];
+                            }
+                        }
+
+                        redirects += 1;
+                        await drain( response );
+                        continue;
+                    }
+
+                    if( location && redirectLimit > 0 && redirects >= redirectLimit )
+                    {
+                        throw await runBeforeError( new HttpError( `Too many redirects (${redirectLimit})`, {
                             status : response.status,
                             code   : 'HTTP_ERROR',
                             response
-                        });
+                        }), hooks.beforeError );
                     }
+                }
 
-                    let nextUrl = parsedNext.toString();
-                    let override: Request | undefined;
-                    const prevOrigin = new URL( request.url ).origin;
+                if( canRetryBody && shouldRetry({ attempt, method : currentMethod, retry, status : response.status }))
+                {
+                    composed.cleanup();
 
-                    previousUrl = request.url;
-
-                    for( const hook of hooks.beforeRedirect )
+                    for( const hook of hooks.beforeRetry )
                     {
-                        const next = await hook( request, response, nextUrl, merged );
-
-                        if( next instanceof Request )
-                        {
-                            override = next;
-                            nextUrl = next.url;
-                        }
-                        else if( typeof next === 'string' )
-                        {
-                            nextUrl = next;
-                        }
+                        await hook( request, undefined, attempt, response );
                     }
 
-                    if( override )
-                    {
-                        pending = override;
-                        currentUrl = override.url;
-                        currentMethod = override.method;
-                    }
-                    else
-                    {
-                        currentUrl = nextUrl;
-
-                        const redirected = redirectMethod( currentMethod, response.status );
-
-                        currentMethod = redirected.method;
-
-                        if( redirected.dropBody )
-                        {
-                            encoded = { body : undefined, headers : {} };
-
-                            for( const key of BODY_HEADERS )
-                            {
-                                delete baseHeaders[key];
-                            }
-                        }
-                    }
-
-                    if( new URL( currentUrl ).origin !== prevOrigin )
-                    {
-                        for( const key of SENSITIVE_HEADERS )
-                        {
-                            delete baseHeaders[key];
-                            delete encoded.headers[key];
-                        }
-                    }
-
-                    redirects += 1;
                     await drain( response );
+
+                    await retrySleep( computeRetryDelay( attempt, response.headers.get( 'retry-after' ), retry ), hooks.beforeError, userSignal, cancelSignal );
+
+                    attempt += 1;
                     continue;
                 }
 
-                if( location && redirectLimit > 0 && redirects >= redirectLimit )
+                for( const hook of hooks.afterResponse )
                 {
-                    throw new HttpError( `Too many redirects (${redirectLimit})`, {
+                    const next = await hook( request, response, merged );
+
+                    if( next instanceof Response ){ response = next }
+                }
+
+                if( merged.onDownloadProgress )
+                {
+                    response = applyDownloadProgress( response, merged.onDownloadProgress );
+                }
+
+                if( !statusAllowed( response.status, merged ))
+                {
+                    let bodyData: unknown;
+
+                    try
+                    {
+                        bodyData = await withSignal( readErrorBody( response ), signal );
+                    }
+                    catch( cause )
+                    {
+                        throw await runBeforeError( abortError( cause, timeoutSignal, cancelSignal, userSignal ), hooks.beforeError );
+                    }
+
+                    const error = new HttpError( `Request failed with status ${response.status}`, {
                         status : response.status,
                         code   : 'HTTP_ERROR',
+                        body   : bodyData,
                         response
                     });
+
+                    throw await runBeforeError( error, hooks.beforeError );
                 }
-            }
 
-            for( const hook of hooks.afterResponse )
-            {
-                const next = await hook( request, response, merged );
+                const res = new ClientResponse<T>( response );
 
-                if( next instanceof Response ){ response = next }
-            }
-
-            if( !isStreamingBody( encoded.body ) && shouldRetry({ attempt, method : currentMethod, retry, status : response.status }))
-            {
-                for( const hook of hooks.beforeRetry )
+                if( !flag.skipAutoJson && shouldParseJson( merged, response ))
                 {
-                    await hook( request, undefined, attempt );
+                    try
+                    {
+                        await withSignal( res.json<T>(), signal );
+                    }
+                    catch( cause )
+                    {
+                        if( cause instanceof SyntaxError ){ throw cause }
+
+                        throw await runBeforeError( abortError( cause, timeoutSignal, cancelSignal, userSignal ), hooks.beforeError );
+                    }
                 }
 
-                await sleep( computeRetryDelay( attempt, response.headers.get( 'retry-after' ), retry ), userSignal, cancelSignal );
-                attempt += 1;
-                await drain( response );
-                continue;
+                return res;
             }
-
-            if( merged.onDownloadProgress )
+            finally
             {
-                response = applyDownloadProgress( response, merged.onDownloadProgress );
+                composed.cleanup();
             }
-
-            if( !statusAllowed( response.status, merged ))
-            {
-                const bodyData = await readErrorBody( response );
-                let error = new HttpError( `Request failed with status ${response.status}`, {
-                    status : response.status,
-                    code   : 'HTTP_ERROR',
-                    body   : bodyData,
-                    response
-                });
-
-                for( const hook of hooks.beforeError )
-                {
-                    const next = await hook( error );
-
-                    if( next instanceof HttpError ){ error = next }
-                }
-
-                throw error;
-            }
-
-            const res = new ClientResponse( response );
-
-            if( shouldParseJson( merged, response ))
-            {
-                await res.json();
-            }
-
-            return res;
         }
     }
 }

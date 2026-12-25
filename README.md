@@ -34,7 +34,7 @@ const session = await iam.get('/auth/session', {
 npm install @webergency-utils/client
 ```
 
-Requires a `fetch` runtime: Node.js 18+, Bun, Deno, or a browser / Worker with `fetch`, `FormData`, and `AbortSignal.timeout`. No peer dependencies or environment variables. The package does not import `node:` modules.
+Requires a `fetch` runtime: Node.js 18+, Bun, Deno, or a browser / Worker with `fetch` and `FormData`. No peer dependencies or environment variables. The package does not import `node:` modules.
 
 ## Architecture & Internals
 
@@ -61,8 +61,8 @@ options + path → URL / headers / body
 ## Glossary
 
 - **Client** — HTTP instance with defaults (`webroot`, headers, timeout, retry, hooks, cookie jar).
-- **ClientResponse** — wrapper around `Response` with `data` (auto-parsed JSON), `json()`, `text()`, `buffer()`, `stream()`.
-- **ClientPromise** — `Promise<ClientResponse>` plus `.json()` / `.text()` / `.buffer()` shortcuts.
+- **ClientResponse<T>** — wrapper around `Response` with `data` (`T | undefined`, auto-parsed JSON), `json<U>()`, `text()`, `buffer()`, `stream()`.
+- **ClientPromise<T>** — `Promise<ClientResponse<T>>` plus `.json<U>()` / `.text()` / `.buffer()` / `.stream()` shortcuts. Calling `.stream()` synchronously skips eager JSON auto-parse.
 - **HttpError** — thrown on HTTP/network/timeout failures (`code`, `status`, `body`).
 - **CookieJar** — in-memory RFC-style cookie store, opt-in on `Client`. SameSite defaults to Lax; `None` requires `Secure`.
 - **Querystring** — nested query stringify/parse used for `query` and `form`.
@@ -98,8 +98,8 @@ const client = new Client({
 |---|---|---|---|
 | `webroot` | `string` | — | Base URL. Alias: `baseURL`. |
 | `baseURL` | `string` | — | Same as `webroot`. |
-| `headers` | `HeadersInit` | — | Default headers; request headers win on conflict. |
-| `timeout` | `number` | — | Abort after this many milliseconds. |
+| `headers` | `ClientHeaders` | — | Default headers (`HeadersInit \| Record<string, string \| string[] \| null \| undefined>`). Request headers win; `undefined` keeps inherited, `null` deletes inherited. |
+| `timeout` | `number` | — | Per-attempt timeout in milliseconds, covering request dispatch and body reads (error body / auto-parsed JSON). |
 | `retry` | `number \| RetryOptions` | `{ limit: 2 }` | Retries for GET/HEAD/PUT/DELETE on network errors and 429/502/503/504. `delay` / `jitter` optional. |
 | `hooks` | `ClientHooks` | — | `beforeRequest`, `afterResponse`, `beforeRetry`, `beforeError`, `beforeRedirect` arrays. |
 | `throwHttpError` | `boolean` | `true` | Throw `HttpError` when status is not 2xx. |
@@ -119,13 +119,13 @@ const client = new Client({
 
 #### Methods
 
-Each of `get`, `post`, `put`, `patch`, `delete`, `head`, `options` takes `(url: string, options?: RequestOptions)` and returns a `ClientPromise`.
+Each of `get`, `post`, `put`, `patch`, `delete`, `head`, `options` is generic (`<T = unknown>`), takes `(url: string, options?: RequestOptions)`, and returns a `ClientPromise<T>`.
 
-**`request(method, url, options?)`** — any verb (`method` is uppercased).
+**`request<T = unknown>(method, url, options?)`** — any verb (`method` is uppercased).
 
-Static methods with the same names are one-shots (`Client.get(url, options)`, `Client.request('OPTIONS', url)`).
+Static methods with the same names are one-shots (`Client.get<T>(url, options)`, `Client.request<T>('OPTIONS', url)`).
 
-**`extend(options: ClientOptions): Client`** — derived client. Headers and hooks are merged; an inherited jar is reused unless `cookieJar` is set.
+**`extend(options: ClientOptions): Client`** — derived client. Headers and hooks are merged (use `null` to delete an inherited header); an inherited jar is reused unless `cookieJar` is set.
 
 **Request `options`** (in addition to constructor fields; per-request wins):
 
@@ -133,8 +133,8 @@ Static methods with the same names are one-shots (`Client.get(url, options)`, `C
 |---|---|---|
 | `query` | `unknown` | Nested object/array encoded onto the URL. |
 | `body` | `unknown` | Object → JSON unless `content-type` is urlencoded. `string` / `Buffer` / `Blob` / `FormData` / `ReadableStream` / Node `Readable` pass through. |
-| `form` | `Record<string, unknown>` | `application/x-www-form-urlencoded` via querystring. |
-| `multipart` | `Record<string, unknown>` | `multipart/form-data` via `FormData`. |
+| `form` | `Record<string, unknown> \| object` | `application/x-www-form-urlencoded` via querystring. |
+| `multipart` | `Record<string, unknown> \| object` | `multipart/form-data` via `FormData`. |
 | `signal` | `AbortSignal` | Merged with `timeout` and `cancelToken.signal`. |
 | `redirect` | `RequestRedirect` | Passed to `fetch` when the library is not following redirects itself (`follow` by default). |
 
@@ -158,14 +158,14 @@ await iam.post('/upload', {
 });
 ```
 
-### `ClientResponse`
+### `ClientResponse<T = unknown>`
 
-Wraps `Response`. Body methods read the payload once and cache bytes. When `Content-Type` is JSON, `data` is filled before the promise resolves.
+Wraps `Response`. Body methods read the payload once and cache bytes. When `Content-Type` is JSON, `data` is filled before the promise resolves (unless `.stream()` is called on the returned `ClientPromise`, or `responseType: 'stream'` is set).
 
 ```typescript
-const res = await iam.get( '/auth/session' );
+const res = await iam.get<{ user: { id: string } }>( '/auth/session' );
 
-res.data; // { user: { id: '…' } }
+res.data; // { user: { id: '…' } } | undefined
 ```
 
 | Member | Type | Description |
@@ -173,17 +173,17 @@ res.data; // { user: { id: '…' } }
 | `ok` | `boolean` | `response.ok` |
 | `status` | `number` | HTTP status |
 | `headers` | `Headers` | Response headers |
-| `url` | `string` | Final URL |
-| `data` | `unknown \| undefined` | Parsed JSON when auto-parse ran or after `json()`. |
+| `url` | `string` | Final URL (preserved with `onDownloadProgress`) |
+| `data` | `T \| undefined` | Parsed JSON when auto-parse ran or after `json()`. |
 | `raw` | `Response` | Underlying `Response` |
-| `json<T>()` | `Promise<T>` | Parse UTF-8 JSON |
+| `json<U = T>()` | `Promise<U>` | Parse UTF-8 JSON |
 | `text()` | `Promise<string>` | UTF-8 text |
 | `buffer()` | `Promise<Uint8Array>` | Raw bytes (`Buffer` in Node) |
 | `stream()` | `ReadableStream<Uint8Array>` | Web stream of the body |
 
-### `ClientPromise`
+### `ClientPromise<T = unknown>`
 
-A `Promise<ClientResponse>` with shortcuts so `await client.get(url).json<T>()` works.
+A `Promise<ClientResponse<T>>` with `.json<U = T>()`, `.text()`, `.buffer()`, and `.stream()` shortcuts. Calling `.stream()` synchronously skips eager JSON auto-parse so the underlying response stream stays unread.
 
 ### `HttpError`
 
@@ -261,11 +261,15 @@ Joins `webroot` with a relative `path` (stripping leading slashes and verifying 
 
 ### Types
 
-`ClientOptions`, `RequestOptions`, `ClientHooks`, `FetchInit`, `ResponseType`, `BeforeRequestHook`, `AfterResponseHook`, `BeforeRetryHook`, `BeforeErrorHook`, `BeforeRedirectHook`, `RetryOptions`, `RetryDelay`, `ProgressEvent`, `ProgressHandler`, `CancelTokenSource`, `CookieRecord`, `SameSite`, `HttpErrorCode`, `QueryParseOptions`, `QueryType`.
+`ClientOptions`, `RequestOptions`, `ClientHeaders`, `ClientHooks`, `FetchInit`, `ResponseType`, `BeforeRequestHook`, `AfterResponseHook`, `BeforeRetryHook`, `BeforeErrorHook`, `BeforeRedirectHook`, `RetryOptions`, `RetryDelay`, `ProgressEvent`, `ProgressHandler`, `CancelTokenSource`, `CookieRecord`, `SameSite`, `HttpErrorCode`, `QueryParseOptions`, `QueryType`.
 
 `RetryOptions`: `{ limit?, methods?, statusCodes?, delay?, jitter? }`. Default methods are GET/HEAD/PUT/DELETE; default status codes are 429, 502, 503, 504. `delay(attempt, retryAfter)` replaces the built-in backoff. `jitter: true` adds up to 20% extra delay; a number is that fraction.
 
-`beforeRedirect` receives `(request, response, url, options)` and may return a new URL string or a `Request` for the next hop. It runs only when redirects are followed in-library.
+`beforeRetry` receives `(request, error, attempt, response?)` — `response` is provided for status-triggered retries, `error` for fetch failures.
+
+`beforeError` runs before every thrown `HttpError` (HTTP status errors, `TIMEOUT`, `CANCELED`, `NETWORK`, and redirect errors).
+
+`beforeRedirect` receives `(request, response, url, options)` and may return a new URL string (absolute or relative to `request.url`) or a `Request` for the next hop. Returned URLs and `Request`s are validated to use `http:` or `https:`. It runs only when redirects are followed in-library. `afterResponse` runs after retries settle.
 
 ## Troubleshooting
 

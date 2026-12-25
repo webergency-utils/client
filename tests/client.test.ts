@@ -1626,4 +1626,637 @@ describe( 'Client', () =>
             message : 'abort-before-sleep'
         });
     });
+
+    it( 'should strip fragment from webroot and preserve fragment when appending query', async () =>
+    {
+        expect( resolveUrl( 'https://api.example.com/v1#section', 'users' )).toBe( 'https://api.example.com/v1/users' );
+        expect( resolveUrl( 'https://api.example.com/v1?a=1#section', 'users' )).toBe( 'https://api.example.com/v1/users' );
+        expect( resolveUrl( 'https://api.example.com/v1#sec?x=1', 'users' )).toBe( 'https://api.example.com/v1/users' );
+
+        const fetchMock = vi.fn( async ( _req: Request ) => jsonResponse({}));
+        const client = new Client({ fetch : fetchMock as typeof fetch });
+
+        await client.get( 'https://api.example.com/items#top', { query : { page : 2 } });
+        await client.get( 'https://api.example.com/items?sort=asc#top', { query : { page : 2 } });
+
+        expect( fetchMock.mock.calls[0][0].url ).toBe( 'https://api.example.com/items?page=2#top' );
+        expect( fetchMock.mock.calls[1][0].url ).toBe( 'https://api.example.com/items?sort=asc&page=2#top' );
+    });
+
+    it( 'should reject protocol changes on opaque-origin webroots', () =>
+    {
+        expect(() => resolveUrl( 'file:///tmp/app', 'javascript:alert(1)' )).toThrow( TypeError );
+        expect(() => resolveUrl( 'data:text/html,hi', 'javascript:alert(1)' )).toThrow( TypeError );
+    });
+
+    it( 'should unset inherited headers when set to null in extend() or request headers', async () =>
+    {
+        const fetchMock = vi.fn( async ( _req: Request ) => jsonResponse({}));
+        const parent = new Client({
+            headers : { 'x-a' : '1', 'x-b' : '2', 'x-c' : '3' },
+            fetch   : fetchMock as typeof fetch
+        });
+        const child = parent.extend({
+            headers : { 'x-a' : null, 'x-b' : undefined }
+        });
+
+        await child.get( 'https://api.example.com/one' );
+        await parent.get( 'https://api.example.com/two', { headers : { 'x-c' : null, 'x-b' : undefined } });
+
+        expect( fetchMock.mock.calls[0][0].headers.has( 'x-a' )).toBe( false );
+        expect( fetchMock.mock.calls[0][0].headers.get( 'x-b' )).toBe( '2' );
+        expect( fetchMock.mock.calls[0][0].headers.get( 'x-c' )).toBe( '3' );
+        expect( fetchMock.mock.calls[1][0].headers.get( 'x-a' )).toBe( '1' );
+        expect( fetchMock.mock.calls[1][0].headers.get( 'x-b' )).toBe( '2' );
+        expect( fetchMock.mock.calls[1][0].headers.has( 'x-c' )).toBe( false );
+    });
+
+    it( 'should support generic typing on Client verb methods', async () =>
+    {
+        interface User
+        {
+            id   : number
+            name : string
+        }
+
+        const client = new Client({
+            fetch : ( async () => jsonResponse({ id : 7, name : 'Ada' })) as typeof fetch
+        });
+
+        const res = await client.get<User>( 'https://api.example.com/me' );
+        const user: User | undefined = res.data;
+        const jsonUser: User = await client.get<User>( 'https://api.example.com/me' ).json();
+        const staticUser: User = await Client.get<User>( 'https://api.example.com/me', {
+            fetch : ( async () => jsonResponse({ id : 7, name : 'Ada' })) as typeof fetch
+        }).json();
+
+        expect( user ).toEqual({ id : 7, name : 'Ada' });
+        expect( jsonUser ).toEqual({ id : 7, name : 'Ada' });
+        expect( staticUser ).toEqual({ id : 7, name : 'Ada' });
+    });
+
+    it( 'should skip eager JSON auto-parse when ClientPromise.stream() is called', async () =>
+    {
+        const client = new Client({
+            fetch : ( async () => jsonResponse({ ok : true })) as typeof fetch
+        });
+
+        const stream = await client.get( 'https://api.example.com/stream' ).stream();
+
+        expect( await new Response( stream ).text()).toBe( '{"ok":true}' );
+
+        const res = await client.get( 'https://api.example.com/data' );
+
+        expect( res.data ).toEqual({ ok : true });
+    });
+
+    it( 'should clean up timeout timers and fallback abort listeners when an attempt finishes or throws', async () =>
+    {
+        const originalAny = AbortSignal.any;
+        // @ts-expect-error — older runtimes
+        delete AbortSignal.any;
+
+        const clearSpy = vi.spyOn( globalThis, 'clearTimeout' );
+        const controller = new AbortController();
+        const removeSpy = vi.spyOn( controller.signal, 'removeEventListener' );
+
+        try
+        {
+            const client = new Client({
+                timeout : 5_000,
+                signal  : controller.signal,
+                fetch   : ( async () => jsonResponse({ ok : true })) as typeof fetch
+            });
+
+            await client.get( 'https://api.example.com/ok' );
+
+            expect( clearSpy ).toHaveBeenCalled();
+            expect( removeSpy ).toHaveBeenCalledWith( 'abort', expect.any( Function ));
+
+            clearSpy.mockClear();
+            removeSpy.mockClear();
+
+            const failing = new Client({
+                timeout : 5_000,
+                signal  : controller.signal,
+                fetch   : ( async () => jsonResponse({ ok : true })) as typeof fetch,
+                hooks   : {
+                    beforeRequest : [ () => { throw new Error( 'boom' ) } ]
+                }
+            });
+
+            await expect( failing.get( 'https://api.example.com/fail' )).rejects.toThrow( 'boom' );
+            expect( clearSpy ).toHaveBeenCalled();
+            expect( removeSpy ).toHaveBeenCalledWith( 'abort', expect.any( Function ));
+        }
+        finally
+        {
+            clearSpy.mockRestore();
+            removeSpy.mockRestore();
+            AbortSignal.any = originalAny;
+        }
+    });
+
+    it( 'should enforce timeout during auto-parsed JSON and error body reads', async () =>
+    {
+        const hangingJsonClient = new Client({
+            timeout : 20,
+            fetch   : ( async () => new Response( new ReadableStream({ start(){} }), {
+                status  : 200,
+                headers : { 'content-type' : 'application/json' }
+            })) as typeof fetch
+        });
+
+        await expect( hangingJsonClient.get( 'https://api.example.com/hang-json' )).rejects.toMatchObject({
+            code : 'TIMEOUT'
+        });
+
+        const hangingErrorClient = new Client({
+            timeout : 20,
+            fetch   : ( async () => new Response( new ReadableStream({ start(){} }), {
+                status  : 500,
+                headers : { 'content-type' : 'application/json' }
+            })) as typeof fetch
+        });
+
+        await expect( hangingErrorClient.get( 'https://api.example.com/hang-err' )).rejects.toMatchObject({
+            code : 'TIMEOUT'
+        });
+    });
+
+    it( 'should wrap stream errors during auto-parsed JSON into NETWORK HttpError while preserving SyntaxError', async () =>
+    {
+        const brokenStream = new ReadableStream({
+            start( controller )
+            {
+                controller.error( new Error( 'stream broke' ));
+            }
+        });
+        const client = new Client({
+            fetch : ( async () => new Response( brokenStream, {
+                status  : 200,
+                headers : { 'content-type' : 'application/json' }
+            })) as typeof fetch
+        });
+
+        await expect( client.get( 'https://api.example.com/broken' )).rejects.toMatchObject({
+            code : 'NETWORK'
+        });
+
+        const badJson = new Client({
+            fetch : ( async () => new Response( '{bad', {
+                status  : 200,
+                headers : { 'content-type' : 'application/json' }
+            })) as typeof fetch
+        });
+
+        await expect( badJson.get( 'https://api.example.com/bad-json' )).rejects.toThrow( SyntaxError );
+    });
+
+    it( 'should use non-AbortError Error reason message for CANCELED HttpError', async () =>
+    {
+        const controller = new AbortController();
+        const client = new Client({
+            signal : controller.signal,
+            fetch  : ( async ( input: Request ) =>
+            {
+                throw input.signal.reason;
+            }) as typeof fetch
+        });
+
+        controller.abort( new Error( 'user clicked cancel' ));
+
+        await expect( client.get( 'https://api.example.com/x' )).rejects.toMatchObject({
+            code    : 'CANCELED',
+            message : 'user clicked cancel'
+        });
+    });
+
+    it( 'should run beforeError hooks on cancel, timeout, network, and redirect errors', async () =>
+    {
+        const seen: string[] = [];
+        const hook = ( error: HttpError ) =>
+        {
+            seen.push( error.code + ':' + error.message );
+
+            return new HttpError( 'wrapped:' + error.code, {
+                code     : error.code,
+                status   : error.status,
+                response : error.response,
+                cause    : error
+            });
+        };
+
+        const { token, cancel } = CancelToken.source();
+
+        cancel( 'pre' );
+
+        await expect( new Client({
+            cancelToken : token,
+            hooks       : { beforeError : [ hook ] },
+            fetch       : ( async () => jsonResponse({})) as typeof fetch
+        }).get( 'https://api.example.com/a' )).rejects.toMatchObject({ message : 'wrapped:CANCELED' });
+
+        await expect( new Client({
+            retry : 0,
+            hooks : { beforeError : [ hook ] },
+            fetch : ( async () => { throw new Error( 'down' ) }) as typeof fetch
+        }).get( 'https://api.example.com/b' )).rejects.toMatchObject({ message : 'wrapped:NETWORK' });
+
+        await expect( new Client({
+            timeout : 15,
+            hooks   : { beforeError : [ hook ] },
+            fetch   : (( input: Request ) => new Promise(( _resolve, reject ) =>
+            {
+                input.signal.addEventListener( 'abort', () => reject( input.signal.reason ));
+            })) as typeof fetch
+        }).get( 'https://api.example.com/c' )).rejects.toMatchObject({ message : 'wrapped:TIMEOUT' });
+
+        await expect( new Client({
+            maxRedirects : 1,
+            hooks        : { beforeError : [ hook ] },
+            fetch        : ( async ( input: Request ) => new Response( null, {
+                status  : 302,
+                headers : { location : input.url.endsWith( '/1' ) ? '/2' : '/3' }
+            })) as typeof fetch
+        }).get( 'https://api.example.com/1' )).rejects.toMatchObject({ message : 'wrapped:HTTP_ERROR' });
+
+        expect( seen ).toEqual([
+            'CANCELED:pre',
+            'NETWORK:Network request failed',
+            'TIMEOUT:Request timed out',
+            'HTTP_ERROR:Too many redirects (1)'
+        ]);
+    });
+
+    it( 'should resolve relative URLs and reject invalid URLs or protocols returned by beforeRedirect', async () =>
+    {
+        const fetchMock = vi.fn( async ( input: Request ) =>
+        {
+            if( input.url === 'https://example.com/start' )
+            {
+                return new Response( null, { status : 302, headers : { location : '/old' } });
+            }
+
+            expect( input.url ).toBe( 'https://example.com/relative' );
+
+            return jsonResponse({ ok : true });
+        });
+        const client = new Client({
+            fetch : fetchMock as typeof fetch,
+            hooks : {
+                beforeRedirect : [ () => '/relative' ]
+            }
+        });
+
+        expect(( await client.get( 'https://example.com/start' )).data ).toEqual({ ok : true });
+
+        const badProtoString = new Client({
+            fetch : ( async () => new Response( null, { status : 302, headers : { location : '/ok' } })) as typeof fetch,
+            hooks : {
+                beforeRedirect : [ () => 'javascript:alert(1)' ]
+            }
+        });
+
+        await expect( badProtoString.get( 'https://example.com/start' )).rejects.toMatchObject({
+            code   : 'HTTP_ERROR',
+            status : 302
+        });
+
+        const badProtoReq = new Client({
+            fetch : ( async () => new Response( null, { status : 302, headers : { location : '/ok' } })) as typeof fetch,
+            hooks : {
+                beforeRedirect : [ () => new Request( 'ftp://example.com/file' ) ]
+            }
+        });
+
+        await expect( badProtoReq.get( 'https://example.com/start' )).rejects.toMatchObject({
+            code   : 'HTTP_ERROR',
+            status : 302
+        });
+
+        const badUrlString = new Client({
+            fetch : ( async () => new Response( null, { status : 302, headers : { location : '/ok' } })) as typeof fetch,
+            hooks : {
+                beforeRedirect : [ () => 'http://[::1:bad' ]
+            }
+        });
+
+        await expect( badUrlString.get( 'https://example.com/start' )).rejects.toMatchObject({
+            code   : 'HTTP_ERROR',
+            status : 302
+        });
+    });
+
+    it( 'should preserve beforeRedirect Request override across retries, forward signal, and merge cookies', async () =>
+    {
+        const jar = new CookieJar();
+
+        jar.set( 'https://example.com/', 'jar=2; Path=/' );
+
+        let targetCalls = 0;
+        const fetchMock = vi.fn( async ( input: Request ) =>
+        {
+            if( input.url === 'https://example.com/start' )
+            {
+                return new Response( null, { status : 302, headers : { location : '/skip' } });
+            }
+
+            targetCalls += 1;
+            expect( input.url ).toBe( 'https://example.com/target' );
+            expect( input.headers.get( 'cookie' )).toBe( 'manual=1; jar=2' );
+            expect( input.headers.get( 'x-custom' )).toBe( 'keep' );
+            expect( input.signal ).toBeDefined();
+
+            if( targetCalls === 1 )
+            {
+                return new Response( 'busy', { status : 503 });
+            }
+
+            return jsonResponse({ ok : true });
+        });
+        const client = new Client({
+            cookieJar : jar,
+            timeout   : 5_000,
+            retry     : { limit : 1, delay : () => 0 },
+            fetch     : fetchMock as typeof fetch,
+            hooks     : {
+                beforeRedirect : [
+                    () => new Request( 'https://example.com/target', {
+                        headers : { cookie : 'manual=1', 'x-custom' : 'keep' }
+                    })
+                ]
+            }
+        });
+
+        expect(( await client.get( 'https://example.com/start' )).data ).toEqual({ ok : true });
+        expect( targetCalls ).toBe( 2 );
+    });
+
+    it( 'should enforce timeout on a beforeRedirect Request override hop', async () =>
+    {
+        const client = new Client({
+            timeout : 20,
+            fetch   : ( async ( input: Request ) =>
+            {
+                if( input.url === 'https://example.com/start' )
+                {
+                    return new Response( null, { status : 302, headers : { location : '/skip' } });
+                }
+
+                return new Promise(( _resolve, reject ) =>
+                {
+                    input.signal.addEventListener( 'abort', () => reject( input.signal.reason ));
+                });
+            }) as typeof fetch,
+            hooks : {
+                beforeRedirect : [ () => new Request( 'https://example.com/slow' ) ]
+            }
+        });
+
+        await expect( client.get( 'https://example.com/start' )).rejects.toMatchObject({
+            code : 'TIMEOUT'
+        });
+    });
+
+    it( 'should throw HttpError on 307/308 redirect with a streaming body', async () =>
+    {
+        for( const status of [ 307, 308 ])
+        {
+            const stream = new ReadableStream({
+                start( controller )
+                {
+                    controller.enqueue( new TextEncoder().encode( 'chunk' ));
+                    controller.close();
+                }
+            });
+            const client = new Client({
+                maxRedirects : 5,
+                fetch        : ( async () => new Response( null, {
+                    status,
+                    headers : { location : '/next' }
+                })) as typeof fetch
+            });
+
+            await expect( client.post( 'https://example.com/upload', { body : stream })).rejects.toMatchObject({
+                code    : 'HTTP_ERROR',
+                status,
+                message : 'Cannot follow 307/308 redirect with a streaming body'
+            });
+        }
+    });
+
+    it( 'should run afterResponse after retries, pass response to beforeRetry, and cancel body before sleeping', async () =>
+    {
+        const events: string[] = [];
+        let calls = 0;
+        let seenRetryResponse: Response | undefined;
+        const firstBody = new ReadableStream({
+            start( controller )
+            {
+                controller.enqueue( new TextEncoder().encode( 'err' ));
+            },
+            cancel()
+            {
+                events.push( 'cancel' );
+            }
+        });
+        const firstResponse = new Response( firstBody, { status : 503 });
+        const client = new Client({
+            retry : {
+                limit : 1,
+                delay : () =>
+                {
+                    events.push( 'sleep' );
+
+                    return 0;
+                }
+            },
+            fetch : ( async () =>
+            {
+                calls += 1;
+
+                if( calls === 1 ){ return firstResponse }
+
+                return jsonResponse({ ok : true });
+            }) as typeof fetch,
+            hooks : {
+                beforeRetry : [
+                    ( _req, _err, _attempt, response ) =>
+                    {
+                        events.push( 'beforeRetry' );
+                        seenRetryResponse = response;
+                    }
+                ],
+                afterResponse : [
+                    ( _req, response ) =>
+                    {
+                        events.push( `afterResponse:${response.status}` );
+                    }
+                ]
+            }
+        });
+
+        expect(( await client.get( 'https://api.example.com/order' )).data ).toEqual({ ok : true });
+        expect( seenRetryResponse ).toBe( firstResponse );
+        expect( events ).toEqual([ 'beforeRetry', 'cancel', 'sleep', 'afterResponse:200' ]);
+    });
+
+    it( 'should preserve res.url when onDownloadProgress is enabled', async () =>
+    {
+        const fetchMock = vi.fn( async () =>
+        {
+            const res = new Response( 'hello', {
+                status  : 200,
+                headers : { 'content-length' : '5' }
+            });
+
+            Object.defineProperty( res, 'url', { value : 'https://api.example.com/final' });
+
+            return res;
+        });
+        const client = new Client({ fetch : fetchMock as typeof fetch });
+        const res = await client.get( 'https://api.example.com/start', {
+            onDownloadProgress : () => {}
+        });
+
+        expect( res.url ).toBe( 'https://api.example.com/final' );
+        expect( await res.text()).toBe( 'hello' );
+    });
+
+    it( 'should handle pre-aborted signal during body read and underlying rejection with active signal', async () =>
+    {
+        const controller = new AbortController();
+        const clientPreAborted = new Client({
+            signal : controller.signal,
+            fetch  : ( async () =>
+            {
+                controller.abort( 'during-fetch' );
+
+                return jsonResponse({ ok : true });
+            }) as typeof fetch
+        });
+
+        await expect( clientPreAborted.get( 'https://api.example.com/pre-abort' )).rejects.toMatchObject({
+            code    : 'CANCELED',
+            message : 'during-fetch'
+        });
+
+        const brokenStream = new ReadableStream({
+            start( ctrl )
+            {
+                ctrl.error( new Error( 'read-fail' ));
+            }
+        });
+        const clientRejectWithSignal = new Client({
+            timeout : 5_000,
+            fetch   : ( async () => new Response( brokenStream, {
+                status  : 200,
+                headers : { 'content-type' : 'application/json' }
+            })) as typeof fetch
+        });
+
+        await expect( clientRejectWithSignal.get( 'https://api.example.com/read-fail' )).rejects.toMatchObject({
+            code : 'NETWORK'
+        });
+    });
+
+    it( 'should use default message for a pre-canceled CancelToken without a reason', async () =>
+    {
+        const { token, cancel } = CancelToken.source();
+
+        cancel();
+
+        await expect( new Client({
+            cancelToken : token,
+            fetch       : ( async () => jsonResponse({})) as typeof fetch
+        }).get( 'https://api.example.com/x' )).rejects.toMatchObject({
+            code    : 'CANCELED',
+            message : 'Request canceled'
+        });
+    });
+
+    it( 'should leave relative URL unchanged without webroot inside Client', async () =>
+    {
+        const client = new Client({
+            fetch : ( async () => jsonResponse({})) as typeof fetch
+        });
+
+        await expect( client.get( '/relative-only' )).rejects.toThrow( TypeError );
+    });
+
+    it( 'should handle non-retryable and body-bearing beforeRedirect Request overrides with signal', async () =>
+    {
+        const fetchMock = vi.fn( async ( input: Request ) =>
+        {
+            if( input.url === 'https://example.com/start' )
+            {
+                return new Response( null, { status : 302, headers : { location : '/skip' } });
+            }
+
+            expect( input.method ).toBe( 'POST' );
+            expect( await input.text()).toBe( 'payload' );
+            expect( input.signal ).toBeDefined();
+
+            return jsonResponse({ ok : true });
+        });
+
+        const clientDefaultDuplex = new Client({
+            retry   : 0,
+            timeout : 5_000,
+            fetch   : fetchMock as typeof fetch,
+            hooks   : {
+                beforeRedirect : [
+                    () => new Request( 'https://example.com/dest', { method : 'POST', body : 'payload' })
+                ]
+            }
+        });
+
+        expect(( await clientDefaultDuplex.get( 'https://example.com/start' )).data ).toEqual({ ok : true });
+
+        const clientExplicitDuplex = new Client({
+            retry   : 0,
+            timeout : 5_000,
+            duplex  : 'half',
+            fetch   : fetchMock as typeof fetch,
+            hooks   : {
+                beforeRedirect : [
+                    () => new Request( 'https://example.com/dest', { method : 'POST', body : 'payload' })
+                ]
+            }
+        });
+
+        expect(( await clientExplicitDuplex.get( 'https://example.com/start' )).data ).toEqual({ ok : true });
+        expect( fetchMock ).toHaveBeenCalledTimes( 4 );
+    });
+
+    it( 'should run beforeError when signal aborts during retry backoff after a network error', async () =>
+    {
+        const controller = new AbortController();
+        const seen: string[] = [];
+        const client = new Client({
+            retry  : { limit : 2, delay : () => 10_000 },
+            signal : controller.signal,
+            hooks  : {
+                beforeError : [
+                    ( error ) =>
+                    {
+                        seen.push( error.code + ':' + error.message );
+                    }
+                ]
+            },
+            fetch : ( async () =>
+            {
+                setTimeout(() => controller.abort( 'abort-net-sleep' ), 10 );
+
+                throw new Error( 'econnreset' );
+            }) as typeof fetch
+        });
+
+        await expect( client.get( 'https://api.example.com/net-sleep' )).rejects.toMatchObject({
+            code    : 'CANCELED',
+            message : 'abort-net-sleep'
+        });
+        expect( seen ).toEqual([ 'CANCELED:abort-net-sleep' ]);
+    });
 });

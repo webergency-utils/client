@@ -17,9 +17,19 @@ function isFormData( value: unknown ): value is FormData
     return typeof FormData !== 'undefined' && value instanceof FormData;
 }
 
+function isURLSearchParams( value: unknown ): value is URLSearchParams
+{
+    return typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams;
+}
+
 function isReadableStream( value: unknown ): value is ReadableStream
 {
     return typeof ReadableStream !== 'undefined' && value instanceof ReadableStream;
+}
+
+export function isAsyncIterable( value: unknown ): boolean
+{
+    return typeof value === 'object' && value !== null && typeof ( value as AsyncIterable<unknown> )[Symbol.asyncIterator] === 'function';
 }
 
 export function isNodeReadable( value: unknown ): boolean
@@ -35,7 +45,7 @@ export function isNodeReadable( value: unknown ): boolean
 
 export function isStreamingBody( value: unknown ): boolean
 {
-    return isReadableStream( value ) || isNodeReadable( value );
+    return isReadableStream( value ) || isNodeReadable( value ) || isAsyncIterable( value );
 }
 
 function isUrlEncoded( headers: Record<string, string> ): boolean
@@ -43,18 +53,33 @@ function isUrlEncoded( headers: Record<string, string> ): boolean
     return ( headers['content-type'] || '' ).toLowerCase().startsWith( 'application/x-www-form-urlencoded' );
 }
 
-function toBlobPart( value: Blob | Buffer | ArrayBuffer | Uint8Array | File ): Blob
+function toBlobPart( value: Blob | Buffer | ArrayBuffer | ArrayBufferView | File ): Blob
 {
     if( isBlobLike( value )){ return value }
 
     return new Blob([ value as BlobPart ]);
 }
 
+function appendMultipartValue( fd: FormData, key: string, value: unknown ): void
+{
+    if( isBlobLike( value ) || isBuffer( value ) || value instanceof ArrayBuffer || ArrayBuffer.isView( value ))
+    {
+        const blob = toBlobPart( value as Blob | Buffer | ArrayBuffer | ArrayBufferView );
+        const filename = isBlobLike( value ) && 'name' in value ? String(( value as File ).name ) : key;
+
+        fd.append( key, blob, filename );
+    }
+    else
+    {
+        fd.append( key, typeof value === 'string' ? value : stringifyValue( value ));
+    }
+}
+
 export function encodeRequestBody( input:
 {
     body?      : unknown
-    form?      : Record<string, unknown>
-    multipart? : Record<string, unknown>
+    form?      : Record<string, unknown> | object
+    multipart? : Record<string, unknown> | object
     headers    : Record<string, string>
 }): EncodedBody
 {
@@ -68,16 +93,18 @@ export function encodeRequestBody( input:
         {
             if( value === undefined ){ continue }
 
-            if( isBlobLike( value ) || isBuffer( value ) || value instanceof ArrayBuffer || value instanceof Uint8Array )
+            if( Array.isArray( value ))
             {
-                const blob = toBlobPart( value as Blob | Buffer | ArrayBuffer | Uint8Array );
-                const filename = isBlobLike( value ) && 'name' in value ? String(( value as File ).name ) : key;
+                for( const item of value )
+                {
+                    if( item === undefined ){ continue }
 
-                fd.append( key, blob, filename );
+                    appendMultipartValue( fd, key, item );
+                }
             }
             else
             {
-                fd.append( key, typeof value === 'string' ? value : stringifyValue( value ));
+                appendMultipartValue( fd, key, value );
             }
         }
 
@@ -100,7 +127,18 @@ export function encodeRequestBody( input:
         return { body : undefined, headers };
     }
 
-    if( typeof body === 'string' || isBuffer( body ) || isBlobLike( body ) || isFormData( body ) || isReadableStream( body ) || isNodeReadable( body ) || body instanceof ArrayBuffer || body instanceof Uint8Array )
+    if(
+        typeof body === 'string'
+        || isBuffer( body )
+        || isBlobLike( body )
+        || isFormData( body )
+        || isURLSearchParams( body )
+        || isReadableStream( body )
+        || isNodeReadable( body )
+        || isAsyncIterable( body )
+        || body instanceof ArrayBuffer
+        || ArrayBuffer.isView( body )
+    )
     {
         return { body : body as BodyInit, headers };
     }

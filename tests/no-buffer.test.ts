@@ -28,7 +28,7 @@ describe( 'Buffer-absent runtime', () =>
         getBuffer.mockReturnValue( undefined );
     });
 
-    it( 'should return a Uint8Array from buffer() when Buffer is missing', async () =>
+    it( 'should return a Uint8Array copy from buffer() when Buffer is missing', async () =>
     {
         const res = new ClientResponse( new Response( 'hi' ));
         const bytes = await res.buffer();
@@ -36,6 +36,10 @@ describe( 'Buffer-absent runtime', () =>
         expect( bytes ).toBeInstanceOf( Uint8Array );
         expect( bytes ).not.toBeInstanceOf( Buffer );
         expect( new TextDecoder().decode( bytes )).toBe( 'hi' );
+
+        bytes[0] = 0x58;
+        expect( await res.text()).toBe( 'hi' );
+        expect( new TextDecoder().decode( await res.buffer())).toBe( 'hi' );
     });
 
     it( 'should still pass a Uint8Array body through when Buffer is missing', async () =>

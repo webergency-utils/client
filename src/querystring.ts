@@ -1,7 +1,7 @@
 const SEP = '&';
 const EQ = '=';
 const DEL = ';';
-const INT_RE = /^[0-9]+$/;
+const INT_RE = /^(?:0|[1-9][0-9]*)$/;
 const SIGNED_INT_RE = /^[+-]?[0-9]+$/;
 const SIGNED_FLOAT_RE = /^[+-]?([0-9]*\.[0-9]+)$/;
 const MAX_ARRAY_INDEX = 1000;
@@ -38,7 +38,7 @@ function maxNumericKey( obj: Record<string, unknown> ): number
     {
         if( isArrayIndex( key ))
         {
-            max = parseInt( key, 10 );
+            max = Math.max( max, parseInt( key, 10 ));
         }
     }
 
@@ -66,7 +66,7 @@ function decodeQueryPart( value: string ): string
     return safeDecode( normalized );
 }
 
-function expand( data: unknown, pairs: string[] = [], prefix = '' ): string[]
+function expand( data: unknown, pairs: string[] = [], prefix = '', seen: WeakSet<object> = new WeakSet()): string[]
 {
     if( data === undefined )
     {
@@ -85,30 +85,53 @@ function expand( data: unknown, pairs: string[] = [], prefix = '' ): string[]
     {
         if( prefix ){ pairs.push( prefix + '=' + data ) }
     }
+    else if( typeof data === 'bigint' )
+    {
+        if( prefix ){ pairs.push( prefix + '=' + String( data )) }
+    }
     else if( typeof data === 'string' )
     {
         if( prefix ){ pairs.push( prefix + '=' + encodeURIComponent( data )) }
     }
-    else if( Array.isArray( data ))
+    else if( data instanceof Date )
     {
-        for( let i = 0; i < data.length; ++i )
-        {
-            expand( data[i], pairs, prefix + '[' + i + ']' );
-        }
+        if( prefix ){ pairs.push( prefix + '=' + encodeURIComponent( data.toISOString())) }
     }
     else if( typeof data === 'object' )
     {
-        for( const key in data as Record<string, unknown> )
+        if( seen.has( data )){ throw new TypeError( 'Circular reference in query object' ) }
+
+        seen.add( data );
+
+        try
         {
-            if( !hasOwn( data, key )){ continue }
+            if( Array.isArray( data ))
+            {
+                for( let i = 0; i < data.length; ++i )
+                {
+                    expand( data[i], pairs, prefix + '[' + i + ']', seen );
+                }
+            }
+            else
+            {
+                for( const key in data as Record<string, unknown> )
+                {
+                    if( !hasOwn( data, key )){ continue }
 
-            const encodedKey = encodeURIComponent( key );
+                    const encodedKey = encodeURIComponent( key );
 
-            expand(
-                ( data as Record<string, unknown> )[key],
-                pairs,
-                prefix ? prefix + '[' + encodedKey + ']' : encodedKey
-            );
+                    expand(
+                        ( data as Record<string, unknown> )[key],
+                        pairs,
+                        prefix ? prefix + '[' + encodedKey + ']' : encodedKey,
+                        seen
+                    );
+                }
+            }
+        }
+        finally
+        {
+            seen.delete( data );
         }
     }
 
@@ -160,7 +183,7 @@ function assignQuery( query: QueryRecord, key: string, value: unknown, types?: Q
                 ? obj.length - 1
                 : maxNumericKey( obj );
 
-            if( k === -1 || i === keys.length - 1 || hasOwn( obj[k], keys[i + 1]))
+            if( k === -1 || i === keys.length - 1 || typeof obj[k] !== 'object' || obj[k] === null || hasOwn( obj[k], keys[i + 1]))
             {
                 k += 1;
             }
@@ -220,7 +243,7 @@ export function stringify( data: unknown ): string
 export function parse( queryString: string, options: QueryParseOptions = {}): Record<string, unknown>
 {
     const data: Record<string, unknown> = Object.create( null );
-    let lastPair = 0;
+    let lastPair = queryString.startsWith( '?' ) ? 1 : 0;
 
     do
     {
@@ -259,7 +282,7 @@ export function parse( queryString: string, options: QueryParseOptions = {}): Re
 
 export function parseCookies( cookieString?: string | null ): Record<string, string>
 {
-    const cookies: Record<string, string> = {};
+    const cookies: Record<string, string> = Object.create( null );
     let lastPair = 0;
 
     if( !cookieString ){ return cookies }
@@ -277,9 +300,16 @@ export function parseCookies( cookieString?: string | null ): Record<string, str
             if( value !== -1 && value < pair )
             {
                 const key = safeDecode( cookieString.substring( lastPair, value ).trim());
-                const val = safeDecode( cookieString.substring( value + 1, pair ).trim());
+                let rawVal = cookieString.substring( value + 1, pair ).trim();
 
-                if( key && !isBlockedKey( key ))
+                if( rawVal.length >= 2 && rawVal.startsWith( '"' ) && rawVal.endsWith( '"' ))
+                {
+                    rawVal = rawVal.slice( 1, -1 );
+                }
+
+                const val = safeDecode( rawVal );
+
+                if( key && !isBlockedKey( key ) && !hasOwn( cookies, key ))
                 {
                     cookies[key] = val;
                 }

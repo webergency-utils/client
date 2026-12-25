@@ -23,16 +23,17 @@ export type CookieRecord =
         expires?  : number
         httpOnly? : boolean
         sameSite? : SameSite
+        hostOnly? : boolean
     };
 
 type StoredCookie = CookieRecord &
 {
-    score       : { domain : number, path : number }
-    sourceSite  : string
-    sameSite    : SameSite
-    hostOnly    : boolean
-    cleanDomain : string
-    encoded     : string
+    sourceSite   : string
+    sameSite     : SameSite
+    hostOnly     : boolean
+    cleanDomain  : string
+    encoded      : string
+    creationTime : number
 };
 
 type PathMap = DefaultMap<string, Map<string, StoredCookie>>;
@@ -41,22 +42,11 @@ type RootMap = DefaultMap<string, DomainMap>;
 
 const MULTI_PART_TLD_RE = /^(?:co|org|gov|ac|net|edu|or|ne|com)\.[a-z]{2}$/i;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_AGE_RE = /^-?\d+$/;
+const SET_COOKIE_SPLIT_RE = /,(?=\s*[^;,=\s]+=)/;
 const DOT_CHAR = 46;
 const SLASH_CHAR = 47;
-
-function safeDecode( value: string ): string
-{
-    if( !value.includes( '%' )){ return value }
-
-    try
-    {
-        return decodeURIComponent( value );
-    }
-    catch
-    {
-        return value;
-    }
-}
 
 function cleanHost( domain: string ): string
 {
@@ -65,18 +55,23 @@ function cleanHost( domain: string ): string
     return lower.charCodeAt( 0 ) === DOT_CHAR ? lower.replace( /^\.+/, '' ) : lower;
 }
 
+function stripTrailingDots( domain: string ): string
+{
+    return domain.replace( /\.+$/, '' );
+}
+
 function isPublicSuffix( domain: string ): boolean
 {
-    const clean = cleanHost( domain );
+    const clean = stripTrailingDots( cleanHost( domain ));
 
-    if( !clean.includes( '.' )){ return true }
+    if( !clean || !clean.includes( '.' )){ return true }
 
     return MULTI_PART_TLD_RE.test( clean );
 }
 
 function root( domain: string ): string
 {
-    const clean = cleanHost( domain );
+    const clean = stripTrailingDots( cleanHost( domain ));
     const lastDot = clean.lastIndexOf( '.' );
 
     if( lastDot === -1 ){ return clean }
@@ -97,30 +92,23 @@ function root( domain: string ): string
     return lastTwo;
 }
 
-function countChar( value: string, charCode: number ): number
+function defaultPath( pathname: string ): string
 {
-    let count = 0;
+    if( !pathname || !pathname.startsWith( '/' )){ return '/' }
 
-    for( let i = 0; i < value.length; ++i )
-    {
-        if( value.charCodeAt( i ) === charCode ){ count += 1 }
-    }
+    const lastSlash = pathname.lastIndexOf( '/' );
 
-    return count;
+    if( lastSlash <= 0 ){ return '/' }
+
+    return pathname.slice( 0, lastSlash );
 }
 
-function scoreOf( domain: string, path: string, hostOnly: boolean )
+function pathMatch( requestPath: string, cookiePath: string ): boolean
 {
-    return {
-        domain : countChar( domain, DOT_CHAR ) + ( hostOnly ? 0.5 : 0 ),
-        path   : countChar( path, SLASH_CHAR )
-    };
-}
+    const reqPath = requestPath || '/';
 
-function overridesCookie( cur: StoredCookie, old: StoredCookie ): boolean
-{
-    return cur.score.domain > old.score.domain
-        || ( cur.score.domain === old.score.domain && cur.score.path > old.score.path );
+    return reqPath === cookiePath
+        || ( reqPath.startsWith( cookiePath ) && ( cookiePath.endsWith( '/' ) || reqPath.charCodeAt( cookiePath.length ) === SLASH_CHAR ));
 }
 
 function isIpHostname( host: string ): boolean
@@ -178,28 +166,28 @@ function parseSetCookie( cookieStr: string, url: URL ): StoredCookie | undefined
 
     if( eqIdx <= 0 ){ return undefined }
 
-    const rawName = parts[0].slice( 0, eqIdx ).trim();
-    const rawValue = parts[0].slice( eqIdx + 1 ).trim();
+    const name = parts[0].slice( 0, eqIdx ).trim();
+    const value = parts[0].slice( eqIdx + 1 ).trim();
 
-    if( !rawName ){ return undefined }
+    if( !name ){ return undefined }
+
+    if( CONTROL_CHAR_RE.test( name ) || CONTROL_CHAR_RE.test( value )){ return undefined }
 
     const host = url.hostname.toLowerCase();
-    const pathname = url.pathname.endsWith( '/' ) ? url.pathname : url.pathname + '/';
-    const name = safeDecode( rawName );
-    const value = safeDecode( rawValue );
     const cookie: StoredCookie =
     {
         name,
         value,
-        domain      : '.' + host,
-        path        : pathname,
-        score       : { domain : 0, path : 0 },
-        sourceSite  : siteKey( url ),
-        sameSite    : 'lax',
-        hostOnly    : true,
-        cleanDomain : host,
-        encoded     : encodeURIComponent( name ) + '=' + encodeURIComponent( value )
+        domain       : '.' + host,
+        path         : defaultPath( url.pathname ),
+        sourceSite   : siteKey( url ),
+        sameSite     : 'lax',
+        hostOnly     : true,
+        cleanDomain  : host,
+        encoded      : name + '=' + value,
+        creationTime : 0
     };
+    let hasMaxAge = false;
 
     for( let i = 1; i < parts.length; ++i )
     {
@@ -218,9 +206,9 @@ function parseSetCookie( cookieStr: string, url: URL ): StoredCookie | undefined
                 cookie.hostOnly = false;
             }
         }
-        else if( key === 'path' && val )
+        else if( key === 'path' )
         {
-            cookie.path = val.endsWith( '/' ) ? val : val + '/';
+            cookie.path = val && val.startsWith( '/' ) ? val : defaultPath( url.pathname );
         }
         else if( key === 'secure' )
         {
@@ -232,20 +220,24 @@ function parseSetCookie( cookieStr: string, url: URL ): StoredCookie | undefined
         }
         else if( key === 'max-age' )
         {
-            const seconds = parseInt( val, 10 );
-
-            if( !Number.isNaN( seconds ))
+            if( MAX_AGE_RE.test( val ))
             {
-                cookie.expires = Date.now() + 1000 * seconds;
+                const seconds = parseInt( val, 10 );
+
+                hasMaxAge = true;
+                cookie.expires = seconds <= 0 ? 0 : Date.now() + 1000 * seconds;
             }
         }
         else if( key === 'expires' )
         {
-            const ts = Date.parse( val );
-
-            if( !Number.isNaN( ts ) && cookie.expires === undefined )
+            if( !hasMaxAge )
             {
-                cookie.expires = ts;
+                const ts = Date.parse( val );
+
+                if( !Number.isNaN( ts ))
+                {
+                    cookie.expires = ts;
+                }
             }
         }
         else if( key === 'samesite' )
@@ -256,14 +248,22 @@ function parseSetCookie( cookieStr: string, url: URL ): StoredCookie | undefined
 
     if( cookie.sameSite === 'none' && !cookie.secure ){ return undefined }
 
-    cookie.score = scoreOf( cookie.domain, cookie.path, cookie.hostOnly );
-
     return cookie;
 }
 
 export default class CookieJar
 {
     #domains : RootMap = new DefaultMap();
+    #seq = 0;
+
+    #prune( rootKey: string, domainKey: string, pathKey: string, rootMap: DomainMap, domainMap: PathMap, pathMap: Map<string, StoredCookie> ): void
+    {
+        if( pathMap.size === 0 ){ domainMap.delete( pathKey ) }
+
+        if( domainMap.size === 0 ){ rootMap.delete( domainKey ) }
+
+        if( rootMap.size === 0 ){ this.#domains.delete( rootKey ) }
+    }
 
     set( url: string, cookieStr: string ): void
     {
@@ -284,36 +284,83 @@ export default class CookieJar
 
         const host = parsed.hostname.toLowerCase();
 
-        if( !cookie.hostOnly && ( !domainMatch( host, cookie.domain ) || isPublicSuffix( cookie.domain ) || isIpHostname( host )))
+        if( !cookie.hostOnly )
         {
-            cookie.domain = '.' + host;
-            cookie.cleanDomain = host;
-            cookie.hostOnly = true;
-            cookie.score = scoreOf( cookie.domain, cookie.path, true );
+            if( isIpHostname( host ))
+            {
+                if( cookie.cleanDomain !== host ){ return }
+
+                cookie.domain = '.' + host;
+                cookie.hostOnly = true;
+            }
+            else if( isPublicSuffix( cookie.domain ) || !domainMatch( host, cookie.domain ))
+            {
+                return;
+            }
         }
 
-        const expired = cookie.expires !== undefined && cookie.expires <= Date.now();
-        const deleted = !cookie.value || cookie.value === 'deleted' || expired;
-        const domainKey = cookie.hostOnly ? host : cookie.domain;
-        const rootMap = this.#domains.get( root( cookie.domain ), () => new DefaultMap())!;
-        const domainMap = rootMap.get( domainKey, () => new DefaultMap())!;
-        const pathMap = domainMap.get( cookie.path, () => new Map())!;
+        const isHttps = parsed.protocol === 'https:';
 
-        if( deleted )
+        if( cookie.secure && !isHttps ){ return }
+
+        if( cookie.name.startsWith( '__Secure-' ) && !( cookie.secure && isHttps )){ return }
+
+        if( cookie.name.startsWith( '__Host-' ) && !( cookie.secure && isHttps && cookie.hostOnly && cookie.path === '/' )){ return }
+
+        const now = Date.now();
+        const domainKey = cookie.hostOnly ? host : cookie.domain;
+        const rootKey = root( cookie.domain );
+        const existingRootMap = this.#domains.get( rootKey );
+        const existingDomainMap = existingRootMap?.get( domainKey );
+        const existingPathMap = existingDomainMap?.get( cookie.path );
+        const existing = existingPathMap?.get( cookie.name );
+
+        if( existing && existing.secure && !isHttps && ( existing.expires === undefined || existing.expires > now )){ return }
+
+        const expired = cookie.expires !== undefined && cookie.expires <= now;
+
+        if( expired )
         {
-            pathMap.delete( cookie.name );
+            if( existingPathMap )
+            {
+                existingPathMap.delete( cookie.name );
+                this.#prune( rootKey, domainKey, cookie.path, existingRootMap!, existingDomainMap!, existingPathMap );
+            }
+
+            return;
+        }
+
+        const rootMap = existingRootMap ?? this.#domains.get( rootKey, () => new DefaultMap())!;
+        const domainMap = existingDomainMap ?? rootMap.get( domainKey, () => new DefaultMap())!;
+        const pathMap = existingPathMap ?? domainMap.get( cookie.path, () => new Map())!;
+
+        if( existing )
+        {
+            cookie.creationTime = existing.creationTime;
         }
         else
         {
-            pathMap.set( cookie.name, cookie );
+            this.#seq += 1;
+            cookie.creationTime = this.#seq;
         }
+
+        pathMap.set( cookie.name, cookie );
     }
 
     storeFromResponse( url: string, headers: Headers ): void
     {
-        const list = typeof headers.getSetCookie === 'function'
-            ? headers.getSetCookie()
-            : [];
+        let list: string[];
+
+        if( typeof headers.getSetCookie === 'function' )
+        {
+            list = headers.getSetCookie();
+        }
+        else
+        {
+            const combined = typeof headers.get === 'function' ? headers.get( 'set-cookie' ) : null;
+
+            list = combined ? combined.split( SET_COOKIE_SPLIT_RE ) : [];
+        }
 
         for( const cookieStr of list )
         {
@@ -345,8 +392,8 @@ export default class CookieJar
         const requestSite = parsed.protocol + '//' + ( isIpHostname( host ) ? host : hostRoot );
         const firstParty = !initiatorUrl || siteKey( initiatorUrl ) === requestSite;
         const directParty = !previousParsed || siteKey( previousParsed ) === requestSite;
-        const jar = new Map<string, StoredCookie>();
-        const path = ( parsed.pathname.replace( /\/+$/, '' ) || '' ) + '/';
+        const matched: StoredCookie[] = [];
+        const reqPath = parsed.pathname;
         const now = Date.now();
 
         for( const [ subdomain, paths ] of cookies.entries())
@@ -355,7 +402,7 @@ export default class CookieJar
 
             for( const [ cookiePath, pathCookies ] of paths.entries())
             {
-                if( !path.startsWith( cookiePath )){ continue }
+                if( !pathMatch( reqPath, cookiePath )){ continue }
 
                 for( const cookie of pathCookies.values())
                 {
@@ -379,19 +426,22 @@ export default class CookieJar
                         if( cookie.sameSite === 'strict' && !directParty ){ continue }
                     }
 
-                    const old = jar.get( cookie.name );
-
-                    if( !old || overridesCookie( cookie, old ))
-                    {
-                        jar.set( cookie.name, cookie );
-                    }
+                    matched.push( cookie );
                 }
+
+                if( pathCookies.size === 0 ){ paths.delete( cookiePath ) }
             }
+
+            if( paths.size === 0 ){ cookies.delete( subdomain ) }
         }
+
+        if( cookies.size === 0 ){ this.#domains.delete( hostRoot ) }
+
+        matched.sort(( a, b ) => b.path.length - a.path.length || a.creationTime - b.creationTime );
 
         let result = '';
 
-        for( const cookie of jar.values())
+        for( const cookie of matched )
         {
             result = result ? result + '; ' + cookie.encoded : cookie.encoded;
         }
@@ -402,15 +452,23 @@ export default class CookieJar
     cookies(): CookieRecord[]
     {
         const list: CookieRecord[] = [];
+        const now = Date.now();
 
-        for( const rootMap of this.#domains.values())
+        for( const [ rootKey, rootMap ] of this.#domains.entries())
         {
-            for( const domain of rootMap.values())
+            for( const [ domainKey, domainMap ] of rootMap.entries())
             {
-                for( const path of domain.values())
+                for( const [ pathKey, pathMap ] of domainMap.entries())
                 {
-                    for( const cookie of path.values())
+                    for( const [ name, cookie ] of pathMap.entries())
                     {
+                        if( cookie.expires !== undefined && cookie.expires <= now )
+                        {
+                            pathMap.delete( name );
+
+                            continue;
+                        }
+
                         list.push({
                             name     : cookie.name,
                             value    : cookie.value,
@@ -419,11 +477,18 @@ export default class CookieJar
                             secure   : cookie.secure,
                             expires  : cookie.expires,
                             httpOnly : cookie.httpOnly,
-                            sameSite : cookie.sameSite
+                            sameSite : cookie.sameSite,
+                            hostOnly : cookie.hostOnly
                         });
                     }
+
+                    if( pathMap.size === 0 ){ domainMap.delete( pathKey ) }
                 }
+
+                if( domainMap.size === 0 ){ rootMap.delete( domainKey ) }
             }
+
+            if( rootMap.size === 0 ){ this.#domains.delete( rootKey ) }
         }
 
         return list;

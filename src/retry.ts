@@ -37,18 +37,24 @@ export function normalizeRetry( retry: number | RetryOptions | undefined ): Norm
 
     if( typeof retry === 'number' )
     {
+        const limit = Number.isFinite( retry ) ? Math.max( 0, Math.floor( retry )) : 0;
+
         return {
-            limit       : retry,
+            limit,
             methods     : DEFAULT_METHODS_SET,
             statusCodes : DEFAULT_STATUS_SET,
             jitter      : 0
         };
     }
 
-    const jitter = retry.jitter === true ? 0.2 : ( typeof retry.jitter === 'number' ? Math.max( 0, retry.jitter ) : 0 );
+    const rawLimit = retry.limit ?? 2;
+    const limit = Number.isFinite( rawLimit ) ? Math.max( 0, Math.floor( rawLimit )) : 0;
+    const jitter = retry.jitter === true
+        ? 0.2
+        : ( typeof retry.jitter === 'number' ? ( Number.isFinite( retry.jitter ) ? Math.max( 0, retry.jitter ) : 0 ) : 0 );
 
     return {
-        limit       : retry.limit ?? 2,
+        limit,
         methods     : retry.methods ? new Set( retry.methods.map( m => m.toUpperCase())) : DEFAULT_METHODS_SET,
         statusCodes : retry.statusCodes ? new Set( retry.statusCodes ) : DEFAULT_STATUS_SET,
         delay       : retry.delay,
@@ -85,7 +91,8 @@ export function retryDelay( attempt: number, retryAfter: string | null ): number
 
 export function computeRetryDelay( attempt: number, retryAfter: string | null, retry: NormalizedRetry, random = Math.random ): number
 {
-    const base = retry.delay ? retry.delay( attempt, retryAfter ) : retryDelay( attempt, retryAfter );
+    const rawBase = retry.delay ? retry.delay( attempt, retryAfter ) : retryDelay( attempt, retryAfter );
+    const base = Number.isFinite( rawBase ) ? Math.max( 0, rawBase ) : 0;
 
     if( retry.jitter <= 0 ){ return base }
 
